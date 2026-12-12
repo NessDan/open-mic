@@ -1,13 +1,400 @@
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "openmic/key_controller.h"
 #include "openmic/sound_fx.h"
 #include "test_macros.h"
 
-void run_sound_and_key_tests() {
+namespace {
+
+uint64_t compute_pcm_abs_energy(const std::vector<uint8_t>& wav) {
+  if (wav.size() <= 44) {
+    return 0;
+  }
+  uint64_t energy = 0;
+  for (size_t i = 44; i + 2 <= wav.size(); i += 2) {
+    const auto raw = static_cast<uint16_t>(static_cast<uint16_t>(wav[i]) |
+                                           (static_cast<uint16_t>(wav[i + 1]) << 8));
+    const auto sample = static_cast<int16_t>(raw);
+    energy += static_cast<uint64_t>(std::abs(static_cast<int>(sample)));
+  }
+  return energy;
+}
+
+void test_sound_player_synthesis_and_validation() {
   openmic::SoundPlayer player(/*dry_run=*/true);
   TEST_ASSERT(player.is_dry_run());
 
-  openmic::KeyController keys(nullptr, /*dry_run=*/true);
+  player.configure(/*volume_pct=*/75, /*ptt_click_enabled=*/true);
+
+  const openmic::CueType all_cues[] = {
+      openmic::CueType::Unmute,
+      openmic::CueType::Mute,
+      openmic::CueType::PttOpen,
+      openmic::CueType::PttClose,
+  };
+
+  for (openmic::CueType cue : all_cues) {
+    const auto& bytes = player.wav_bytes(cue);
+    TEST_ASSERT(openmic::SoundPlayer::validate_wav_header(bytes));
+    TEST_ASSERT(compute_pcm_abs_energy(bytes) > 0);
+    // Dry-run play must remain completely silent / no OS playback.
+    player.play(cue);
+  }
+
+  // Distinct waveforms for Mute vs Unmute and PttOpen vs PttClose.
+  TEST_ASSERT(player.wav_bytes(openmic::CueType::Unmute) !=
+              player.wav_bytes(openmic::CueType::Mute));
+  TEST_ASSERT(player.wav_bytes(openmic::CueType::PttOpen) !=
+              player.wav_bytes(openmic::CueType::PttClose));
+
+  // Silent at 0% volume, still valid WAV headers.
+  player.configure(/*volume_pct=*/0, /*ptt_click_enabled=*/true);
+  for (openmic::CueType cue : all_cues) {
+    const auto& bytes = player.wav_bytes(cue);
+    TEST_ASSERT(openmic::SoundPlayer::validate_wav_header(bytes));
+    TEST_ASSERT(compute_pcm_abs_energy(bytes) == 0);
+    player.play(cue);
+  }
+
+  // Validation rejects corrupted/malformed WAV headers.
+  TEST_ASSERT(!openmic::SoundPlayer::validate_wav_header({}));
+  std::vector<uint8_t> bad = openmic::SoundPlayer::synthesize_cue_wav(openmic::CueType::Unmute, 50);
+  TEST_ASSERT(openmic::SoundPlayer::validate_wav_header(bad));
+
+  auto bad_riff = bad;
+  bad_riff[0] = 'X';
+  TEST_ASSERT(!openmic::SoundPlayer::validate_wav_header(bad_riff));
+
+  auto bad_channels = bad;
+  bad_channels[22] = 1;  // mono instead of stereo
+  TEST_ASSERT(!openmic::SoundPlayer::validate_wav_header(bad_channels));
+
+  auto bad_truncated = bad;
+  bad_truncated.pop_back();
+  TEST_ASSERT(!openmic::SoundPlayer::validate_wav_header(bad_truncated));
+}
+
+struct SentKeyEvent {
+  uint32_t vk = 0;
+  bool down = false;
+};
+
+void test_key_controller_target_game_ptt_edges() {
+  std::vector<SentKeyEvent> sent;
+  openmic::KeyController keys(
+      [&](uint32_t vk, bool down) {
+        sent.push_back(SentKeyEvent{vk, down});
+      },
+      /*dry_run=*/true);
+
+  TEST_ASSERT(!keys.start_hooks());
+
+  int ptt_cb_count = 0;
+  bool last_ptt = false;
+  int focus_cb_count = 0;
+  bool last_focus_target = false;
+  std::wstring last_focus_exe;
+  keys.set_callbacks(
+      nullptr,
+      [&](bool tx) {
+        ++ptt_cb_count;
+        last_ptt = tx;
+      },
+      [&](bool is_target, const std::wstring& exe) {
+        ++focus_cb_count;
+        last_focus_target = is_target;
+        last_focus_exe = exe;
+      });
+
+  openmic::AppConfig cfg;
+  cfg.ptt_vk = VK_F13;
+  cfg.mute_vk = 'V';
+  cfg.focus_scope = openmic::FocusScope::TargetGamesOnly;
+  keys.apply_config(cfg);
+
+  // Not focused on target game yet -> voice must not press PTT.
+  keys.set_voice_active(true);
+  TEST_ASSERT(!keys.is_transmitting());
+  TEST_ASSERT(sent.empty());
+
+  // Focus target game (case-insensitive + full path check).
+  TEST_ASSERT(openmic::KeyController::exe_matches_target_list(L"Deadlock.EXE", cfg.target_games));
+  TEST_ASSERT(
+      openmic::KeyController::exe_matches_target_list(L"C:\\Steam\\cs2.exe", cfg.target_games));
+  TEST_ASSERT(!openmic::KeyController::exe_matches_target_list(L"chrome.exe", cfg.target_games));
+
+  keys.set_focused_exe_for_test(L"deadlock.exe");
+  TEST_ASSERT(keys.is_target_focused());
+  TEST_ASSERT(focus_cb_count == 1 && last_focus_target && last_focus_exe == L"deadlock.exe");
+  TEST_ASSERT(keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 1 && sent[0].vk == VK_F13 && sent[0].down);
+  TEST_ASSERT(ptt_cb_count == 1 && last_ptt);
+
+  // Repeated true must not emit duplicate DOWN.
+  keys.set_voice_active(true);
+  TEST_ASSERT(sent.size() == 1);
+
+  // Voice off emits single UP.
+  keys.set_voice_active(false);
+  TEST_ASSERT(!keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 2 && sent[1].vk == VK_F13 && !sent[1].down);
+  TEST_ASSERT(ptt_cb_count == 2 && !last_ptt);
+
+  // Focus loss while transmitting releases PTT immediately.
+  keys.set_voice_active(true);
+  TEST_ASSERT(keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 3 && sent[2].vk == VK_F13 && sent[2].down);
+
+  keys.set_focused_exe_for_test(L"chrome.exe");
+  TEST_ASSERT(!keys.is_target_focused());
+  TEST_ASSERT(!keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 4 && sent[3].vk == VK_F13 && !sent[3].down);
+  TEST_ASSERT(focus_cb_count == 2 && !last_focus_target && last_focus_exe == L"chrome.exe");
+}
+
+void test_key_controller_same_key_intercept() {
+  std::vector<SentKeyEvent> sent;
+  openmic::KeyController keys(
+      [&](uint32_t vk, bool down) {
+        sent.push_back(SentKeyEvent{vk, down});
+      },
+      /*dry_run=*/true);
+
+  int mute_cb_count = 0;
+  bool last_muted = false;
+  keys.set_callbacks(
+      [&](bool m) {
+        ++mute_cb_count;
+        last_muted = m;
+      },
+      nullptr, nullptr);
+
+  openmic::AppConfig cfg;
+  cfg.ptt_vk = 'V';
+  cfg.mute_vk = 'V';
+  cfg.swallow_mute_key = true;
+  cfg.focus_scope = openmic::FocusScope::TargetGamesOnly;
+  keys.apply_config(cfg);
+
+  keys.set_focused_exe_for_test(L"deadlock.exe");
+  keys.set_voice_active(true);
+  TEST_ASSERT(keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 1 && sent[0].vk == 'V' && sent[0].down);
+
+  // Synthetic / injected events must be ignored completely.
+  openmic::KeyEventInput injected_flag_ev;
+  injected_flag_ev.vk = 'V';
+  injected_flag_ev.is_down = true;
+  injected_flag_ev.is_injected = true;
+  TEST_ASSERT(!keys.handle_key_event(injected_flag_ev));
   TEST_ASSERT(!keys.is_muted());
-  keys.toggle_muted(/*fire_callback=*/false);
+  TEST_ASSERT(keys.is_transmitting());
+
+  openmic::KeyEventInput tagged_ev;
+  tagged_ev.vk = 'V';
+  tagged_ev.is_down = true;
+  tagged_ev.is_injected = false;
+  tagged_ev.extra_info = openmic::kOpenMicInjectedTag;
+  TEST_ASSERT(!keys.handle_key_event(tagged_ev));
+  TEST_ASSERT(!keys.is_muted());
+  TEST_ASSERT(keys.is_transmitting());
+
+  // Physical 'V' down -> toggles mute ON, releases synthetic 'V', swallows tap.
+  openmic::KeyEventInput phys_down;
+  phys_down.vk = 'V';
+  phys_down.is_down = true;
+  TEST_ASSERT(keys.handle_key_event(phys_down));
   TEST_ASSERT(keys.is_muted());
+  TEST_ASSERT(!keys.is_transmitting());
+  TEST_ASSERT(mute_cb_count == 1 && last_muted);
+  TEST_ASSERT(sent.size() == 2 && sent[1].vk == 'V' && !sent[1].down);
+
+  // Key-repeat down while physically held -> suppressed, still swallowed, no second toggle.
+  TEST_ASSERT(keys.handle_key_event(phys_down));
+  TEST_ASSERT(keys.is_muted());
+  TEST_ASSERT(mute_cb_count == 1);
+
+  // Physical 'V' up -> swallowed, clears held state.
+  openmic::KeyEventInput phys_up;
+  phys_up.vk = 'V';
+  phys_up.is_down = false;
+  TEST_ASSERT(keys.handle_key_event(phys_up));
+  TEST_ASSERT(keys.is_muted());
+
+  // Next physical tap unmutes and resumes PTT (since voice is still active).
+  TEST_ASSERT(keys.handle_key_event(phys_down));
+  TEST_ASSERT(!keys.is_muted());
+  TEST_ASSERT(keys.is_transmitting());
+  TEST_ASSERT(mute_cb_count == 2 && !last_muted);
+  TEST_ASSERT(sent.size() == 3 && sent[2].vk == 'V' && sent[2].down);
+  TEST_ASSERT(keys.handle_key_event(phys_up));
+}
+
+void test_key_controller_printable_passthrough_vs_mouse4() {
+  std::vector<SentKeyEvent> sent;
+  openmic::KeyController keys(
+      [&](uint32_t vk, bool down) {
+        sent.push_back(SentKeyEvent{vk, down});
+      },
+      /*dry_run=*/true);
+
+  openmic::AppConfig cfg;
+  cfg.ptt_vk = VK_F13;
+  cfg.mute_vk = 'V';
+  cfg.swallow_mute_key = true;
+  cfg.focus_scope = openmic::FocusScope::TargetGamesOnly;
+  keys.apply_config(cfg);
+
+  // In chrome.exe, printable mute key 'V' must pass through and NOT toggle mute.
+  keys.set_focused_exe_for_test(L"chrome.exe");
+  TEST_ASSERT(!keys.is_target_focused());
+
+  openmic::KeyEventInput v_down{'V', true, false, 0, 100};
+  openmic::KeyEventInput v_up{'V', false, false, 0, 120};
+  TEST_ASSERT(!keys.handle_key_event(v_down));
+  TEST_ASSERT(!keys.handle_key_event(v_up));
+  TEST_ASSERT(!keys.is_muted());
+
+  // Non-printable mute key Mouse4 (VK_XBUTTON1) STILL toggles mute in chrome.exe.
+  cfg.mute_vk = VK_XBUTTON1;
+  keys.apply_config(cfg);
+
+  openmic::KeyEventInput m4_down{VK_XBUTTON1, true, false, 0, 200};
+  openmic::KeyEventInput m4_up{VK_XBUTTON1, false, false, 0, 220};
+  TEST_ASSERT(keys.handle_key_event(m4_down));
+  TEST_ASSERT(keys.is_muted());
+  TEST_ASSERT(keys.handle_key_event(m4_up));
+}
+
+void test_key_controller_chat_guard_and_cough_mute() {
+  std::vector<SentKeyEvent> sent;
+  openmic::KeyController keys(
+      [&](uint32_t vk, bool down) {
+        sent.push_back(SentKeyEvent{vk, down});
+      },
+      /*dry_run=*/true);
+
+  // 1) Chat-Guard active on printable PTT 'V'.
+  openmic::AppConfig cfg;
+  cfg.ptt_vk = 'V';
+  cfg.mute_vk = VK_XBUTTON1;
+  cfg.cough_mute_vk = VK_XBUTTON2;
+  cfg.chat_guard_enter = true;
+  cfg.focus_scope = openmic::FocusScope::TargetGamesOnly;
+  keys.apply_config(cfg);
+
+  keys.set_focused_exe_for_test(L"deadlock.exe");
+  keys.set_voice_active(true, 1000);
+  TEST_ASSERT(keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 1 && sent[0].vk == 'V' && sent[0].down);
+
+  // Enter pauses chat without swallowing Enter and releases PTT.
+  openmic::KeyEventInput enter_down{VK_RETURN, true, false, 0, 1000};
+  TEST_ASSERT(!keys.handle_key_event(enter_down));
+  TEST_ASSERT(keys.is_chat_paused());
+  TEST_ASSERT(!keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 2 && sent[1].vk == 'V' && !sent[1].down);
+
+  // Before 15,000 ms expiry, voice stays paused.
+  keys.set_voice_active(true, 15999);
+  TEST_ASSERT(keys.is_chat_paused());
+  TEST_ASSERT(!keys.is_transmitting());
+
+  // At >= 15,000 ms, auto-expires and resumes PTT.
+  keys.set_voice_active(true, 16000);
+  TEST_ASSERT(!keys.is_chat_paused());
+  TEST_ASSERT(keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 3 && sent[2].vk == 'V' && sent[2].down);
+
+  // Enter pauses again; Escape clears without swallowing Escape.
+  openmic::KeyEventInput enter2{VK_RETURN, true, false, 0, 20000};
+  TEST_ASSERT(!keys.handle_key_event(enter2));
+  TEST_ASSERT(keys.is_chat_paused());
+  TEST_ASSERT(!keys.is_transmitting());
+
+  openmic::KeyEventInput esc_down{VK_ESCAPE, true, false, 0, 20500};
+  TEST_ASSERT(!keys.handle_key_event(esc_down));
+  TEST_ASSERT(!keys.is_chat_paused());
+  TEST_ASSERT(keys.is_transmitting());
+
+  // 2) Cough hold-to-mute releases PTT while held and resumes on release.
+  openmic::KeyEventInput cough_down{VK_XBUTTON2, true, false, 0, 21000};
+  openmic::KeyEventInput cough_up{VK_XBUTTON2, false, false, 0, 21500};
+  TEST_ASSERT(!keys.handle_key_event(cough_down));
+  TEST_ASSERT(keys.is_cough_muted());
+  TEST_ASSERT(!keys.is_transmitting());
+
+  TEST_ASSERT(!keys.handle_key_event(cough_up));
+  TEST_ASSERT(!keys.is_cough_muted());
+  TEST_ASSERT(keys.is_transmitting());
+
+  // 3) Chat-Guard is IGNORED when PTT is non-printable (VK_F13).
+  cfg.ptt_vk = VK_F13;
+  keys.apply_config(cfg);
+  TEST_ASSERT(keys.is_transmitting());
+  openmic::KeyEventInput enter3{VK_RETURN, true, false, 0, 22000};
+  TEST_ASSERT(!keys.handle_key_event(enter3));
+  TEST_ASSERT(!keys.is_chat_paused());
+  TEST_ASSERT(keys.is_transmitting());
+}
+
+void test_key_controller_capture_and_helpers() {
+  std::vector<SentKeyEvent> sent;
+  openmic::KeyController keys(
+      [&](uint32_t vk, bool down) {
+        sent.push_back(SentKeyEvent{vk, down});
+      },
+      /*dry_run=*/true);
+
+  uint32_t captured_vk = 0;
+  keys.begin_key_capture([&](uint32_t vk) { captured_vk = vk; });
+  TEST_ASSERT(keys.is_capturing_key());
+
+  // Escape cancels capture and swallows Escape without invoking callback.
+  openmic::KeyEventInput esc{VK_ESCAPE, true, false, 0, 100};
+  TEST_ASSERT(keys.handle_key_event(esc));
+  TEST_ASSERT(!keys.is_capturing_key());
+  TEST_ASSERT(captured_vk == 0);
+
+  // Real key capture swallows key and invokes callback.
+  keys.begin_key_capture([&](uint32_t vk) { captured_vk = vk; });
+  openmic::KeyEventInput f15{VK_F15, true, false, 0, 200};
+  TEST_ASSERT(keys.handle_key_event(f15));
+  TEST_ASSERT(!keys.is_capturing_key());
+  TEST_ASSERT(captured_vk == VK_F15);
+
+  // Dry-run bind helper countdown taps configured PTT via mock sender.
+  openmic::AppConfig cfg;
+  cfg.ptt_vk = VK_F16;
+  keys.apply_config(cfg);
+  std::vector<int> ticks;
+  bool bind_done = false;
+  keys.trigger_bind_helper_countdown(
+      3, [&](int rem) { ticks.push_back(rem); }, [&]() { bind_done = true; });
+  TEST_ASSERT(bind_done);
+  TEST_ASSERT(ticks.size() == 3 && ticks[0] == 3 && ticks[1] == 2 && ticks[2] == 1);
+  TEST_ASSERT(sent.size() == 2 && sent[0].vk == VK_F16 && sent[0].down && sent[1].vk == VK_F16 &&
+              !sent[1].down);
+
+  // Dry-run add focused game helper returns focused exe.
+  keys.set_focused_exe_for_test(L"r5apex.exe");
+  std::wstring captured_exe;
+  keys.trigger_add_focused_game_countdown(2, nullptr,
+                                          [&](const std::wstring& exe) { captured_exe = exe; });
+  TEST_ASSERT(captured_exe == L"r5apex.exe");
+}
+
+}  // namespace
+
+void run_sound_and_key_tests() {
+  test_sound_player_synthesis_and_validation();
+  test_key_controller_target_game_ptt_edges();
+  test_key_controller_same_key_intercept();
+  test_key_controller_printable_passthrough_vs_mouse4();
+  test_key_controller_chat_guard_and_cough_mute();
+  test_key_controller_capture_and_helpers();
 }
