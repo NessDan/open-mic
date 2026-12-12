@@ -1,0 +1,32 @@
+# Build artifacts
+build/
+build*/
+.vs/
+out/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+*.exe
+*.pdb
+*.obj
+*.lib
+*.ilk
+*.exp
+*.res
+*.tlog
+*.log
+
+# Runtime config & temp files
+open-mic.ini
+*.tmp
+
+# Secrets & OS files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.DS_Store
+Thumbs.db
