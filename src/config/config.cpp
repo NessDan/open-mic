@@ -28,7 +28,7 @@ namespace {
 
 constexpr wchar_t kStartupRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kStartupValueName[] = L"OpenMic";
-constexpr size_t kMaxConfigFileBytes = 4u * 1024u * 1024u;
+constexpr size_t kMaxConfigFileBytes = size_t{4} * 1024 * 1024;
 
 char to_lower_ascii(char ch) {
   if (ch >= 'A' && ch <= 'Z') {

@@ -447,8 +447,8 @@ struct AppWindow::Impl {
     RectF r{};
     if (!find_region(id, r)) return;
 
-    float tx = r.x;
-    float tw = r.w;
+    float tx;
+    float tw;
     switch (id) {
       case ControlId::OpenThresholdSlider:
       case ControlId::CloseThresholdSlider:

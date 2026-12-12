@@ -27,7 +27,7 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
 constexpr uint32_t kDefaultSampleRate = 48000;
 constexpr size_t kCueCount = 4;
-constexpr size_t kMaxCustomWavBytes = 8u * 1024u * 1024u;
+constexpr size_t kMaxCustomWavBytes = size_t{8} * 1024 * 1024;
 
 size_t cue_index(CueType cue) {
   switch (cue) {

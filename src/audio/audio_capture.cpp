@@ -6,12 +6,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <windows.h>
+
 #include <audioclient.h>
 #include <avrt.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <propidl.h>
-#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
@@ -621,7 +622,6 @@ struct WasapiCapture::Impl {
           continue;
         }
         if (wait_res != WAIT_OBJECT_0 + 2) {
-          stream_broken = true;
           break;
         }
 

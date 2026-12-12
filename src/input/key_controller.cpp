@@ -740,9 +740,12 @@ KeyController::KeyController(SendKeyFn send_key_fn, bool dry_run)
 
 KeyController::~KeyController() {
   if (impl_) {
-    impl_->cancel_and_join_countdowns();
-    stop_hooks();
-    force_release_ptt();
+    try {
+      impl_->cancel_and_join_countdowns();
+      stop_hooks();
+      force_release_ptt();
+    } catch (...) {
+    }
   }
 }
 

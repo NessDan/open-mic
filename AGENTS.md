@@ -13,8 +13,8 @@ OpenMic is an ultra-lightweight native Windows C++20 Win32 tray and studio utili
   - `src/input/` — low-level keyboard/mouse hooks, focus tracking, PTT & mute controller.
   - `src/sound/` — synthesized PCM WAV audio cues and playback.
   - `src/ui/` — GDI/DIB studio UI renderer, HUD overlay pill, tray & main window.
-  - `src/main.cpp` — WinMain entry point and module wiring.
-- `resources/` — DPI-aware manifest and Win32 resource script.
+  - `src/main.cpp` — WinMain entry point, single-instance IPC, CLI modes (`--minimized`, `--toggle-mute`, `--self-test`, `--render-preview`), and module wiring.
+- `resources/` — DPI-aware manifest (`PerMonitorV2`) and Win32 resource script.
 - `tests/` — fast unit and headless rendering tests registered with CTest.
 
 ## Build & Test
@@ -22,14 +22,16 @@ OpenMic is an ultra-lightweight native Windows C++20 Win32 tray and studio utili
 cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+.\build\Release\open-mic.exe --self-test | Out-String
 ```
 
 ## Conventions
 - Fix root causes rather than adding bandaid retries or compensating workarounds.
 - Keep tests fast, deterministic, quiet, and dry-run: never invoke real `SendInput` or `PlaySoundW` in automated tests.
 - Keep the audio callback path strictly zero-allocation and lock-free.
-- Preserve minimal resource usage (`< 10 MB` tray RAM, `< 0.2%` idle/active CPU).
+- Preserve minimal resource usage (`~298 KB` exe, `< 3 MB` tray RAM, `~0.018%` VAD 1-core CPU).
 - Keep all code `/W4` warning-free under MSVC and formatted cleanly with `.clang-format`.
+- In Windows source files, keep `#include <windows.h>` separated by a blank line above other Win32 SDK headers so `clang-format` never sorts them before `<windows.h>`.
 
 ## Status
 

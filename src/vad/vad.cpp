@@ -304,8 +304,9 @@ VadFrameResult VadProcessor::process(const float* mono_samples, size_t count,
       std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(n));
 
       const size_t p95_idx =
-          (n > 1) ? std::min(n - 1, static_cast<size_t>(0.95 * static_cast<double>(n - 1) + 0.5))
-                  : 0;
+          (n > 1)
+              ? std::min(n - 1, static_cast<size_t>(std::lround(0.95 * static_cast<double>(n - 1))))
+              : 0;
       const float p95_db = (n > 0) ? sorted[p95_idx] : -60.0f;
       const float calibrated_open = clamp_f(p95_db + 8.0f, -52.0f, -14.0f);
       const float calibrated_close = calibrated_open - 6.0f;
