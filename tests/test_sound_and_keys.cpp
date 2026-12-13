@@ -316,7 +316,7 @@ void test_key_controller_same_key_intercept() {
   TEST_ASSERT(keys.handle_key_event(phys_up));
 }
 
-void test_key_controller_printable_passthrough_vs_mouse4() {
+void test_key_controller_focus_scope_gates_all_mute_keys() {
   std::vector<SentKeyEvent> sent;
   openmic::KeyController keys(
       [&](uint32_t vk, bool down) {
@@ -331,7 +331,8 @@ void test_key_controller_printable_passthrough_vs_mouse4() {
   cfg.focus_scope = openmic::FocusScope::TargetGamesOnly;
   keys.apply_config(cfg);
 
-  // In chrome.exe, printable mute key 'V' must pass through and NOT toggle mute.
+  // In chrome.exe under TargetGamesOnly, printable 'V', modifier LShift, and Mouse4 must all
+  // pass through without toggling mute.
   keys.set_focused_exe_for_test(L"chrome.exe");
   TEST_ASSERT(!keys.is_target_focused());
 
@@ -341,15 +342,47 @@ void test_key_controller_printable_passthrough_vs_mouse4() {
   TEST_ASSERT(!keys.handle_key_event(v_up));
   TEST_ASSERT(!keys.is_muted());
 
-  // Non-printable mute key Mouse4 (VK_XBUTTON1) STILL toggles mute in chrome.exe.
+  cfg.mute_vk = VK_LSHIFT;
+  keys.apply_config(cfg);
+  openmic::KeyEventInput shift_down{VK_LSHIFT, true, false, 0, 150};
+  openmic::KeyEventInput shift_up{VK_LSHIFT, false, false, 0, 170};
+  TEST_ASSERT(!keys.handle_key_event(shift_down));
+  TEST_ASSERT(!keys.handle_key_event(shift_up));
+  TEST_ASSERT(!keys.is_muted());
+
   cfg.mute_vk = VK_XBUTTON1;
   keys.apply_config(cfg);
-
   openmic::KeyEventInput m4_down{VK_XBUTTON1, true, false, 0, 200};
   openmic::KeyEventInput m4_up{VK_XBUTTON1, false, false, 0, 220};
-  TEST_ASSERT(keys.handle_key_event(m4_down));
+  TEST_ASSERT(!keys.handle_key_event(m4_down));
+  TEST_ASSERT(!keys.handle_key_event(m4_up));
+  TEST_ASSERT(!keys.is_muted());
+
+  // Focusing project8.exe (Deadlock) enables LShift mute toggle, and releasing after alt-tab
+  // cleanly clears the physical down latch.
+  cfg.mute_vk = VK_LSHIFT;
+  keys.apply_config(cfg);
+  keys.set_focused_exe_for_test(L"project8.exe");
+  TEST_ASSERT(keys.is_target_focused());
+  TEST_ASSERT(keys.handle_key_event(shift_down));
   TEST_ASSERT(keys.is_muted());
-  TEST_ASSERT(keys.handle_key_event(m4_up));
+  keys.set_focused_exe_for_test(L"chrome.exe");
+  TEST_ASSERT(keys.handle_key_event(shift_up));
+  TEST_ASSERT(keys.is_muted());
+
+  // Returning to project8.exe allows next LShift tap to unmute.
+  keys.set_focused_exe_for_test(L"project8.exe");
+  TEST_ASSERT(keys.handle_key_event(shift_down));
+  TEST_ASSERT(!keys.is_muted());
+  TEST_ASSERT(keys.handle_key_event(shift_up));
+
+  // Switching to Global scope allows LShift to toggle mute in chrome.exe.
+  cfg.focus_scope = openmic::FocusScope::Global;
+  keys.apply_config(cfg);
+  keys.set_focused_exe_for_test(L"chrome.exe");
+  TEST_ASSERT(keys.handle_key_event(shift_down));
+  TEST_ASSERT(keys.is_muted());
+  TEST_ASSERT(keys.handle_key_event(shift_up));
 }
 
 void test_key_controller_chat_guard_and_cough_mute() {
@@ -477,7 +510,7 @@ void run_sound_and_key_tests() {
   test_cue_stream_mixer_cold_primer_warm_crossfade_and_idle_stop();
   test_key_controller_target_game_ptt_edges();
   test_key_controller_same_key_intercept();
-  test_key_controller_printable_passthrough_vs_mouse4();
+  test_key_controller_focus_scope_gates_all_mute_keys();
   test_key_controller_chat_guard_and_cough_mute();
   test_key_controller_capture_and_helpers();
 }

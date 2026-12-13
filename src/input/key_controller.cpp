@@ -506,6 +506,10 @@ struct KeyController::Impl {
       focused_exe_name = exe_name;
       focused_is_target = next_is_target;
       focused_is_target_atomic.store(next_is_target, std::memory_order_release);
+      if (!is_scope_active_locked() && cough_muted) {
+        cough_muted = false;
+        cough_muted_atomic.store(false, std::memory_order_release);
+      }
       reconcile_ptt_locked(batch);
       if (always_notify || changed) {
         batch.push_focus_change(next_is_target, exe_name);
@@ -573,10 +577,10 @@ struct KeyController::Impl {
           }
         }
 
-        // 4. Cough hold-to-mute.
+        // 4. Cough hold-to-mute (gated by focus scope on key-down; key-up always clears).
         if (cough_mute_vk != 0 && vk_matches(ev.vk, cough_mute_vk)) {
           if (ev.is_down) {
-            if (!cough_muted) {
+            if (is_scope_active_locked() && !cough_muted) {
               cough_muted = true;
               cough_muted_atomic.store(true, std::memory_order_release);
               reconcile_ptt_locked(batch);
@@ -590,7 +594,7 @@ struct KeyController::Impl {
           }
         }
 
-        // 5. Physical mute toggle.
+        // 5. Physical mute toggle (gated by focus scope on key-down; key-up always clears latch).
         if (mute_vk != 0 && vk_matches(ev.vk, mute_vk)) {
           if (!ev.is_down) {
             if (mute_physically_down) {
@@ -598,20 +602,16 @@ struct KeyController::Impl {
               mute_physically_down = false;
               swallowed_mute_down = false;
             }
-          } else {
-            const bool printable_out_of_game = (focus_scope == FocusScope::TargetGamesOnly &&
-                                                !focused_is_target && is_printable_vk(mute_vk));
-            if (!printable_out_of_game) {
-              if (!mute_physically_down) {
-                mute_physically_down = true;
-                muted = !muted;
-                muted_atomic.store(muted, std::memory_order_release);
-                swallowed_mute_down = swallow_mute_key;
-                reconcile_ptt_locked(batch);
-                batch.push_mute_toggle(muted);
-              }
-              swallow = swallowed_mute_down;
+          } else if (is_scope_active_locked()) {
+            if (!mute_physically_down) {
+              mute_physically_down = true;
+              muted = !muted;
+              muted_atomic.store(muted, std::memory_order_release);
+              swallowed_mute_down = swallow_mute_key;
+              reconcile_ptt_locked(batch);
+              batch.push_mute_toggle(muted);
             }
+            swallow = swallowed_mute_down;
           }
         }
       }

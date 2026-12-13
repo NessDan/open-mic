@@ -738,8 +738,8 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"Enter or Esc so talking doesn't spam text chat."};
     case TooltipTarget::FocusScopeToggle:
       return {L"ACTIVATION FOCUS SCOPE",
-              L"Target Games Only holds PTT exclusively when a listed game is focused. Global "
-              L"holds PTT across all apps."};
+              L"Target Games Only restricts both auto-PTT and your physical Mute key to listed "
+              L"games, so typing in other apps never triggers mute."};
     case TooltipTarget::AddFocusedGameBtn:
       return {L"+ ADD FOCUSED GAME (3s)",
               L"Click, then alt-tab into your game within 3 seconds. OpenMic detects that game's "
