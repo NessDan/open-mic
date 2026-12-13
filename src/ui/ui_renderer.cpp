@@ -50,6 +50,9 @@ constexpr Color kAccentMuted = rgb(0xE5, 0x48, 0x4D);  // Crimson
 constexpr Color kAccentAmber = rgb(0xF5, 0xA6, 0x23);  // Click/calibration amber
 constexpr Color kTraceIdle = rgb(0x74, 0x74, 0x6F);    // Neutral phosphor trace
 constexpr Color kTrackTrough = rgb(0x26, 0x26, 0x24);  // Slider track background
+constexpr Color kTooltipBg = rgb(0x22, 0x22, 0x20);    // Elevated popover obsidian
+constexpr Color kTooltipBorder = rgb(0x56, 0x56, 0x50);
+constexpr Color kTooltipBodyInk = rgb(0xC8, 0xC8, 0xC2);
 
 template <typename T>
 class ComPtr {
@@ -545,6 +548,8 @@ struct UiRenderer::Impl {
   HFONT f_hud_aa = nullptr;
 
   DibSurface hud_scratch;
+  DibSurface tooltip_text_scratch;
+  DibSurface tooltip_card_scratch;
 
   ~Impl() { release_fonts(); }
 
@@ -599,29 +604,247 @@ UiRenderer::UiRenderer() : impl_(std::make_unique<Impl>()) {}
 
 UiRenderer::~UiRenderer() = default;
 
+void UiRenderer::release_caches() {
+  if (!impl_) return;
+  impl_->hud_scratch.destroy();
+  impl_->tooltip_text_scratch.destroy();
+  impl_->tooltip_card_scratch.destroy();
+  impl_->release_fonts();
+}
+
+TooltipTarget UiRenderer::control_to_tooltip(ControlId id) {
+  switch (id) {
+    case ControlId::None:
+      return TooltipTarget::None;
+    case ControlId::MuteToggleBtn:
+      return TooltipTarget::MuteToggleBtn;
+    case ControlId::AutoCalibrateBtn:
+      return TooltipTarget::AutoCalibrateBtn;
+    case ControlId::OpenThresholdSlider:
+      return TooltipTarget::OpenThresholdSlider;
+    case ControlId::CloseThresholdSlider:
+      return TooltipTarget::CloseThresholdSlider;
+    case ControlId::VadModeToggle:
+      return TooltipTarget::VadModeToggle;
+    case ControlId::HoldMsSlider:
+      return TooltipTarget::HoldMsSlider;
+    case ControlId::ClickFilterSlider:
+      return TooltipTarget::ClickFilterSlider;
+    case ControlId::DeviceCycleBtn:
+      return TooltipTarget::DeviceCycleBtn;
+    case ControlId::ChannelCycleBtn:
+      return TooltipTarget::ChannelCycleBtn;
+    case ControlId::PttKeyBindBtn:
+      return TooltipTarget::PttKeyBindBtn;
+    case ControlId::PttF13Btn:
+      return TooltipTarget::PttF13Btn;
+    case ControlId::BindInGameBtn:
+      return TooltipTarget::BindInGameBtn;
+    case ControlId::MuteKeyBindBtn:
+      return TooltipTarget::MuteKeyBindBtn;
+    case ControlId::SameAsPttBtn:
+      return TooltipTarget::SameAsPttBtn;
+    case ControlId::SwallowKeyToggle:
+      return TooltipTarget::SwallowKeyToggle;
+    case ControlId::ChatGuardToggle:
+      return TooltipTarget::ChatGuardToggle;
+    case ControlId::FocusScopeToggle:
+      return TooltipTarget::FocusScopeToggle;
+    case ControlId::AddFocusedGameBtn:
+      return TooltipTarget::AddFocusedGameBtn;
+    case ControlId::CueVolumeSlider:
+      return TooltipTarget::CueVolumeSlider;
+    case ControlId::TestSoundBtn:
+      return TooltipTarget::TestSoundBtn;
+    case ControlId::PttClickCueToggle:
+      return TooltipTarget::PttClickCueToggle;
+    case ControlId::HudModeCycleBtn:
+      return TooltipTarget::HudModeCycleBtn;
+    case ControlId::HudCornerCycleBtn:
+      return TooltipTarget::HudCornerCycleBtn;
+    case ControlId::StartupToggle:
+      return TooltipTarget::StartupToggle;
+  }
+  return TooltipTarget::None;
+}
+
+TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
+  switch (target) {
+    case TooltipTarget::MuteToggleBtn:
+      return {L"TOGGLE MICROPHONE MUTE",
+              L"Cuts or restores voice transmission immediately and plays an audio cue. Same as "
+              L"tapping your physical Mute key."};
+    case TooltipTarget::AutoCalibrateBtn:
+      return {L"AUTO-CALIBRATE (3 SECONDS)",
+              L"Stay quiet for 3 seconds while OpenMic measures your room's noise floor and sets "
+              L"optimal Open and Close thresholds."};
+    case TooltipTarget::OpenThresholdSlider:
+      return {L"OPEN THRESHOLD",
+              L"Volume level (dBFS) your voice must reach to trigger Push-to-Talk. Raise it if "
+              L"room noise opens your mic."};
+    case TooltipTarget::CloseThresholdSlider:
+      return {L"CLOSE THRESHOLD (HYSTERESIS)",
+              L"Lower level where your mic stays open once speaking, preventing quiet word endings "
+              L"from cutting out mid-sentence."};
+    case TooltipTarget::VadModeToggle:
+      return {L"VOICE DETECTION ENGINE",
+              L"Smart Voice VAD rejects sharp mechanical keyboard clicks and mouse slams. Raw dB "
+              L"Gate triggers purely on volume."};
+    case TooltipTarget::HoldMsSlider:
+      return {L"RELEASE HOLD TAIL",
+              L"How long Push-to-Talk stays held after your voice drops below Close threshold, "
+              L"bridging natural pauses between words."};
+    case TooltipTarget::ClickFilterSlider:
+      return {L"TRANSIENT CLICK FILTER",
+              L"Minimum sustained voice duration before opening the mic in Smart Voice mode. "
+              L"Filters out brief 5-15 ms keycap clacks."};
+    case TooltipTarget::DeviceCycleBtn:
+      return {L"INPUT MICROPHONE",
+              L"Click to cycle through active Windows recording devices and System Default. "
+              L"Automatically reconnects if USB unplugs."};
+    case TooltipTarget::ChannelCycleBtn:
+      return {L"AUDIO INPUT CHANNEL",
+              L"Selects which mic channel to monitor. Use Left Ch1 (XLR) or Auto/Max for "
+              L"2-channel interfaces like Focusrite Scarlett."};
+    case TooltipTarget::PttKeyBindBtn:
+      return {L"IN-GAME PUSH-TO-TALK KEY",
+              L"The key OpenMic automatically holds down while you speak. Match this to the "
+              L"Push-to-Talk key bound in your game."};
+    case TooltipTarget::PttF13Btn:
+      return {L"USE F13 GHOST KEY",
+              L"Sets PTT to F13 \u2014 a real Windows key not on physical keyboards, so talking "
+              L"never types stray letters in game chat."};
+    case TooltipTarget::BindInGameBtn:
+      return {L"SEND PTT KEY TO GAME (3s)",
+              L"Counts down 3 seconds, then taps your PTT key once so you can bind virtual keys "
+              L"like F13 inside your game's settings."};
+    case TooltipTarget::MuteKeyBindBtn:
+      return {L"PHYSICAL MUTE TOGGLE KEY",
+              L"Tap this physical keyboard or mouse button anytime to mute or unmute OpenMic with "
+              L"a confirmation chime."};
+    case TooltipTarget::SameAsPttBtn:
+      return {L"SHARE PTT & MUTE KEY",
+              L"Sets your physical Mute key to match your PTT key. OpenMic intercepts your "
+              L"physical tap to mute while still sending auto-PTT."};
+    case TooltipTarget::SwallowKeyToggle:
+      return {L"SWALLOW MUTE KEYPRESS",
+              L"Blocks your physical Mute key tap from reaching the game so muting won't trigger "
+              L"abilities. Still types normally when alt-tabbed."};
+    case TooltipTarget::ChatGuardToggle:
+      return {L"IN-GAME CHAT GUARD",
+              L"If PTT is a letter or number key, pressing Enter in-game pauses auto-PTT until "
+              L"Enter or Esc so talking doesn't spam text chat."};
+    case TooltipTarget::FocusScopeToggle:
+      return {L"ACTIVATION FOCUS SCOPE",
+              L"Target Games Only holds PTT exclusively when a listed game is focused. Global "
+              L"holds PTT across all apps."};
+    case TooltipTarget::AddFocusedGameBtn:
+      return {L"+ ADD FOCUSED GAME (3s)",
+              L"Click, then alt-tab into your game within 3 seconds. OpenMic detects that game's "
+              L".exe and adds it to Target Games."};
+    case TooltipTarget::CueVolumeSlider:
+      return {L"AUDIO CUE VOLUME",
+              L"Adjusts loudness of the Mute and Unmute confirmation chimes (0% disables sound "
+              L"cues completely)."};
+    case TooltipTarget::TestSoundBtn:
+      return {L"PREVIEW AUDIO CUE",
+              L"Plays the synthesized chime at your current Cue Volume so you can check loudness "
+              L"without toggling mute."};
+    case TooltipTarget::PttClickCueToggle:
+      return {L"PTT OPEN/CLOSE MICRO-CLICK",
+              L"Plays a subtle quiet radio pip each time Push-to-Talk opens or releases. Off by "
+              L"default to keep callouts clean."};
+    case TooltipTarget::HudModeCycleBtn:
+      return {L"IN-GAME CORNER HUD PILL",
+              L"Click-through status pill over borderless games. Muted Only keeps your screen "
+              L"clear unless your mic is muted."};
+    case TooltipTarget::HudCornerCycleBtn:
+      return {L"HUD OVERLAY POSITION",
+              L"Cycles which screen corner displays the click-through status pill to stay clear of "
+              L"your game's minimap."};
+    case TooltipTarget::StartupToggle:
+      return {L"LAUNCH ON WINDOWS STARTUP",
+              L"Automatically starts OpenMic minimized in the system tray when you sign in to "
+              L"Windows."};
+    case TooltipTarget::HeaderStatePill:
+      return {L"LIVE TRANSMISSION STATUS",
+              L"Shows whether OpenMic is armed and listening, actively holding your PTT key "
+              L"in-game, muted, or paused for text chat."};
+    case TooltipTarget::HeaderScopeReadout:
+      return {L"CURRENT FOREGROUND TARGET",
+              L"Displays the focused target game executable (or Global mode) where auto-PTT is "
+              L"allowed to transmit."};
+    case TooltipTarget::ClickFilteredBadge:
+      return {L"CLICK TRANSIENT REJECTED",
+              L"Flashes when a sharp spike (like a keyboard clack or mouse click) exceeded Open dB "
+              L"but was blocked by Smart VAD."};
+    case TooltipTarget::VoiceConfidenceBadge:
+      return {L"SPEECH CONFIDENCE SCORE",
+              L"Real-time vocal band ratio and harmonic score (0-100%) distinguishing human speech "
+              L"from clicks and fan hum."};
+    case TooltipTarget::NoiseFloorBadge:
+      return {L"ADAPTIVE NOISE FLOOR",
+              L"Continuously estimated background room noise level (fans, AC, hum) used as "
+              L"baseline by Smart Voice VAD."};
+    case TooltipTarget::CurrentDbReadout:
+      return {L"LIVE INPUT LEVEL (dBFS)",
+              L"Current high-pass filtered microphone volume in decibels relative to full scale "
+              L"(0 dB is digital maximum)."};
+    case TooltipTarget::OscilloscopePlot:
+      return {L"REAL-TIME VOICE OSCILLOSCOPE",
+              L"4-second scrolling mic level history against your solid orange Open threshold and "
+              L"dashed green Close threshold."};
+    case TooltipTarget::LevelMeterStrip:
+      return {L"INSTANTANEOUS & PEAK METER",
+              L"Live volume bar with white peak-hold marker and vertical ticks showing your Open "
+              L"and Close gate thresholds."};
+    case TooltipTarget::ActiveTargetsBox:
+      return {L"CONFIGURED TARGET GAMES",
+              L"Executables allowed to receive Push-to-Talk in Target Games mode (Deadlock "
+              L"project8.exe, CS2, Overwatch, Valorant, Apex)."};
+    case TooltipTarget::None:
+      break;
+  }
+  return {};
+}
+
 // ============================================================================
 // Studio Renderer
 // ============================================================================
 
 void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float dpi_scale,
-                               std::vector<UiHitRegion>* out_regions) {
+                               std::vector<UiHitRegion>* out_regions,
+                               std::vector<UiTooltipRegion>* out_tooltips) {
   if (out_regions != nullptr) {
     out_regions->clear();
     out_regions->reserve(24);
+  }
+  if (out_tooltips != nullptr) {
+    out_tooltips->clear();
+    out_tooltips->reserve(33);
   }
   if (!surface.valid()) return;
 
   const float dpi = std::clamp(dpi_scale, 0.75f, 4.0f);
   impl_->ensure_fonts(dpi);
 
+  std::vector<UiTooltipRegion> local_tips;
+  local_tips.reserve(33);
+
   auto sx = [dpi](float v) { return v * dpi; };
   auto srect = [dpi](float x, float y, float w, float h) -> RectF {
     return {x * dpi, y * dpi, w * dpi, h * dpi};
   };
-  auto emit_hit = [out_regions](ControlId id, RectF r) {
+  auto emit_tooltip = [&local_tips](TooltipTarget target, RectF r) {
+    if (target != TooltipTarget::None) {
+      local_tips.push_back({target, r});
+    }
+  };
+  auto emit_hit = [out_regions, &emit_tooltip](ControlId id, RectF r) {
     if (out_regions != nullptr) {
       out_regions->push_back({id, r});
     }
+    emit_tooltip(control_to_tooltip(id), r);
   };
   auto is_hot = [&vm](ControlId id) {
     return vm.hovered_control == id || vm.active_drag_control == id;
@@ -682,11 +905,14 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
   } else {
     scope_line = L"TARGET: GAMES ONLY";
   }
-  draw_text_gdi(surface.dc, impl_->f_mono_small, scope_ink, srect(18.0f, 44.0f, 222.0f, 18.0f),
-                scope_line, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+  const RectF scope_readout_rect = srect(18.0f, 44.0f, 222.0f, 18.0f);
+  emit_tooltip(TooltipTarget::HeaderScopeReadout, scope_readout_rect);
+  draw_text_gdi(surface.dc, impl_->f_mono_small, scope_ink, scope_readout_rect, scope_line,
+                DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
 
   // Live state pill (center).
   const RectF state_pill = srect(248.0f, 19.0f, 264.0f, 36.0f);
+  emit_tooltip(TooltipTarget::HeaderStatePill, state_pill);
   draw_rounded_rect(surface, state_pill, sx(18.0f), state_bg, state_border, sx(1.0f));
   draw_led_dot(surface, state_pill.x + sx(18.0f), state_pill.y + state_pill.h * 0.5f, sx(4.2f),
                state_accent, true);
@@ -725,6 +951,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
   // Top-right live telemetry badges.
   if (vm.click_rejected) {
     const RectF click_pill = srect(274.0f, 89.0f, 108.0f, 18.0f);
+    emit_tooltip(TooltipTarget::ClickFilteredBadge, click_pill);
     draw_rounded_rect(surface, click_pill, sx(3.0f), rgb(0x2E, 0x22, 0x0B), kAccentAmber, sx(1.0f));
     draw_text_gdi(surface.dc, impl_->f_mono_tiny, kAccentAmber, click_pill, L"CLICK FILTERED",
                   DT_CENTER | DT_VCENTER);
@@ -736,6 +963,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
         static_cast<int>(std::lround(std::clamp(vm.voice_confidence, 0.0f, 1.0f) * 100.0f));
     const bool voice_hot = voice_pct >= 55 && !vm.muted;
     const RectF voice_pill = srect(388.0f, 89.0f, 84.0f, 18.0f);
+    emit_tooltip(TooltipTarget::VoiceConfidenceBadge, voice_pill);
     draw_rounded_rect(surface, voice_pill, sx(3.0f),
                       voice_hot ? rgb(0x13, 0x26, 0x1B) : kRecessedBg,
                       voice_hot ? rgb(0x24, 0x6A, 0x41) : kBorderSubtle, sx(1.0f));
@@ -748,6 +976,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
   // NOISE floor badge.
   {
     const RectF noise_pill = srect(478.0f, 89.0f, 96.0f, 18.0f);
+    emit_tooltip(TooltipTarget::NoiseFloorBadge, noise_pill);
     draw_rounded_rect(surface, noise_pill, sx(3.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
     wchar_t nbuf[32]{};
     std::swprintf(nbuf, 32, L"NOISE %.0f dB", std::clamp(vm.noise_floor_db, -96.0f, 0.0f));
@@ -761,12 +990,15 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                            : vm.transmitting
                                ? kAccentTx
                                : (vm.voice_confidence >= 0.55f ? kAccentLive : kInkPrimary);
-    draw_text_gdi(surface.dc, impl_->f_mono_bold, db_color, srect(578.0f, 88.0f, 74.0f, 20.0f),
-                  format_db(vm.current_db, 1), DT_RIGHT | DT_VCENTER);
+    const RectF db_rect = srect(578.0f, 88.0f, 74.0f, 20.0f);
+    emit_tooltip(TooltipTarget::CurrentDbReadout, db_rect);
+    draw_text_gdi(surface.dc, impl_->f_mono_bold, db_color, db_rect, format_db(vm.current_db, 1),
+                  DT_RIGHT | DT_VCENTER);
   }
 
   // Recessed oscilloscope display.
   const RectF scope_box = srect(28.0f, 112.0f, 624.0f, 92.0f);
+  emit_tooltip(TooltipTarget::OscilloscopePlot, scope_box);
   draw_rounded_rect(surface, scope_box, sx(4.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
 
   const RectF plot = srect(60.0f, 117.0f, 586.0f, 82.0f);
@@ -868,7 +1100,8 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     return track_x + norm * track_w;
   };
 
-  // Live horizontal peak meter strip (y = 211..221).
+  // Live horizontal peak meter strip (y = 210..223).
+  emit_tooltip(TooltipTarget::LevelMeterStrip, srect(28.0f, 210.0f, 462.0f, 13.0f));
   draw_text_gdi(surface.dc, impl_->f_mono_tiny, kInkDim, srect(28.0f, 210.0f, 48.0f, 12.0f),
                 L"LEVEL", DT_LEFT | DT_VCENTER);
   const RectF meter_rect = {track_x, sx(211.0f), track_w, sx(10.0f)};
@@ -1216,8 +1449,9 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                     vm.add_game_countdown_sec > 0, kAccentAmber);
   }
 
-  // Recessed active targets preview strip (non-interactive).
+  // Recessed active targets preview strip (non-interactive, hoverable for tooltip).
   const RectF target_box = srect(366.0f, 571.0f, 286.0f, 43.0f);
+  emit_tooltip(TooltipTarget::ActiveTargetsBox, target_box);
   draw_rounded_rect(surface, target_box, sx(4.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
   {
     wchar_t hdr[48]{};
@@ -1323,6 +1557,288 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                   srect(18.0f, 738.0f, 646.0f, 20.0f),
                   L"OPENMIC STUDIO  ·  CLOSE WINDOW TO MINIMIZE TO SYSTEM TRAY",
                   DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+  }
+
+  // --------------------------------------------------------------------------
+  // 7. FLOATING HARDWARE TOOLTIP POPOVER (Glyph-Ink Optical Centering + Fade)
+  // --------------------------------------------------------------------------
+  const TooltipTarget active_tip = (vm.hovered_tooltip != TooltipTarget::None)
+                                       ? vm.hovered_tooltip
+                                       : control_to_tooltip(vm.hovered_control);
+  const float tip_alpha = clamp01(vm.tooltip_opacity);
+  if (active_tip != TooltipTarget::None && tip_alpha > 0.01f &&
+      vm.active_drag_control == ControlId::None && !vm.capturing_ptt_key &&
+      !vm.capturing_mute_key) {
+    const TooltipCopy copy = tooltip_copy_for(active_tip);
+    RectF anchor{};
+    bool found_anchor = false;
+    for (const auto& tr : local_tips) {
+      if (tr.target == active_tip) {
+        anchor = tr.bounds;
+        found_anchor = true;
+        break;
+      }
+    }
+
+    if (found_anchor && copy.title != nullptr && copy.title[0] != L'\0' && copy.body != nullptr &&
+        copy.body[0] != L'\0') {
+      const int max_text_w = std::max(100, static_cast<int>(std::lround(sx(288.0f))));
+      const int title_gap = std::max(3, static_cast<int>(std::lround(sx(4.0f))));
+      const int pad_x = std::max(8, static_cast<int>(std::lround(sx(13.0f))));
+      const int pad_y = std::max(6, static_cast<int>(std::lround(sx(10.0f))));
+
+      // Measure title and wrapped body via GDI.
+      RECT title_rc{0, 0, max_text_w, 0};
+      {
+        HGDIOBJ prev = SelectObject(surface.dc, impl_->f_micro);
+        DrawTextW(surface.dc, copy.title, -1, &title_rc,
+                  DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+        SelectObject(surface.dc, prev);
+      }
+      RECT body_rc{0, 0, max_text_w, 0};
+      {
+        HGDIOBJ prev = SelectObject(surface.dc, impl_->f_label);
+        DrawTextW(surface.dc, copy.body, -1, &body_rc,
+                  DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        SelectObject(surface.dc, prev);
+      }
+
+      const int layout_w = std::max<int>(title_rc.right, body_rc.right);
+      const int title_h = std::max<int>(1, title_rc.bottom);
+      const int body_h = std::max<int>(1, body_rc.bottom);
+      const int scratch_margin = 6;
+      const int scratch_w = std::max(32, layout_w + scratch_margin * 2 + 8);
+      const int scratch_h = std::max(32, title_h + title_gap + body_h + scratch_margin * 2 + 8);
+
+      // Render white-on-black text to measure real glyph ink bounds (zero hardcoded +dy drift).
+      int ink_min_x = scratch_margin;
+      int ink_max_x = scratch_margin + std::max(1, layout_w) - 1;
+      int ink_min_y = scratch_margin;
+      int ink_max_y = scratch_margin + title_h + title_gap + body_h - 1;
+
+      if (impl_->tooltip_text_scratch.create(scratch_w, scratch_h)) {
+        std::memset(
+            impl_->tooltip_text_scratch.pixels, 0,
+            static_cast<size_t>(scratch_w) * static_cast<size_t>(scratch_h) * sizeof(uint32_t));
+        SetBkMode(impl_->tooltip_text_scratch.dc, TRANSPARENT);
+        SetTextColor(impl_->tooltip_text_scratch.dc, RGB(0xFF, 0xFF, 0xFF));
+
+        {
+          HGDIOBJ prev = SelectObject(impl_->tooltip_text_scratch.dc, impl_->f_micro);
+          RECT tr{scratch_margin, scratch_margin, scratch_w - scratch_margin,
+                  scratch_margin + title_h + 4};
+          DrawTextW(impl_->tooltip_text_scratch.dc, copy.title, -1, &tr,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+          SelectObject(impl_->tooltip_text_scratch.dc, prev);
+        }
+        {
+          HGDIOBJ prev = SelectObject(impl_->tooltip_text_scratch.dc, impl_->f_label);
+          RECT br{scratch_margin, scratch_margin + title_h + title_gap, scratch_margin + max_text_w,
+                  scratch_h - 2};
+          DrawTextW(impl_->tooltip_text_scratch.dc, copy.body, -1, &br,
+                    DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+          SelectObject(impl_->tooltip_text_scratch.dc, prev);
+        }
+
+        int found_min_x = scratch_w;
+        int found_max_x = -1;
+        int found_min_y = scratch_h;
+        int found_max_y = -1;
+        for (int py = 0; py < scratch_h; ++py) {
+          const uint32_t* row =
+              impl_->tooltip_text_scratch.pixels + static_cast<size_t>(py) * scratch_w;
+          for (int px = 0; px < scratch_w; ++px) {
+            if ((row[px] & 0x00FFFFFFu) != 0u) {
+              found_min_x = std::min(found_min_x, px);
+              found_max_x = std::max(found_max_x, px);
+              found_min_y = std::min(found_min_y, py);
+              found_max_y = std::max(found_max_y, py);
+            }
+          }
+        }
+        if (found_max_x >= found_min_x && found_max_y >= found_min_y) {
+          ink_min_x = found_min_x;
+          ink_max_x = found_max_x;
+          ink_min_y = found_min_y;
+          ink_max_y = found_max_y;
+        }
+      }
+
+      const int card_w = (ink_max_x - ink_min_x + 1) + 2 * pad_x;
+      const int card_h = (ink_max_y - ink_min_y + 1) + 2 * pad_y;
+      const float radius = sx(5.0f);
+      const float border_w = std::max(1.0f, sx(1.0f));
+
+      if (impl_->tooltip_card_scratch.create(card_w, card_h)) {
+        fill_solid_opaque(impl_->tooltip_card_scratch, kTooltipBg);
+        draw_rounded_rect(impl_->tooltip_card_scratch,
+                          {0.0f, 0.0f, static_cast<float>(card_w), static_cast<float>(card_h)},
+                          radius, kTooltipBg, kTooltipBorder, border_w);
+
+        const int dx = pad_x - ink_min_x;
+        const int dy = pad_y - ink_min_y;
+        SetBkMode(impl_->tooltip_card_scratch.dc, TRANSPARENT);
+        {
+          HGDIOBJ prev = SelectObject(impl_->tooltip_card_scratch.dc, impl_->f_micro);
+          SetTextColor(impl_->tooltip_card_scratch.dc, to_colorref(kInkPrimary));
+          RECT tr{scratch_margin + dx, scratch_margin + dy, card_w - 2,
+                  scratch_margin + dy + title_h + 4};
+          DrawTextW(impl_->tooltip_card_scratch.dc, copy.title, -1, &tr,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+          SelectObject(impl_->tooltip_card_scratch.dc, prev);
+        }
+        {
+          HGDIOBJ prev = SelectObject(impl_->tooltip_card_scratch.dc, impl_->f_label);
+          SetTextColor(impl_->tooltip_card_scratch.dc, to_colorref(kTooltipBodyInk));
+          RECT br{scratch_margin + dx, scratch_margin + dy + title_h + title_gap,
+                  scratch_margin + dx + max_text_w, card_h - 1};
+          DrawTextW(impl_->tooltip_card_scratch.dc, copy.body, -1, &br,
+                    DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+          SelectObject(impl_->tooltip_card_scratch.dc, prev);
+        }
+
+        // Smart placement: prefer above anchor, flip below near top edge, clamp horizontally.
+        const float gap = sx(8.0f);
+        const float edge_x = sx(12.0f);
+        const float edge_y = sx(8.0f);
+        bool place_above = true;
+        float tip_y = std::round(anchor.y - static_cast<float>(card_h) - gap);
+        if (tip_y < edge_y) {
+          place_above = false;
+          tip_y = std::round(anchor.y + anchor.h + gap);
+        }
+        const float max_tip_y =
+            std::max(edge_y, static_cast<float>(surface.height) - edge_y - card_h);
+        tip_y = std::clamp(tip_y, edge_y, max_tip_y);
+
+        const float anchor_cx = anchor.x + anchor.w * 0.5f;
+        const float max_tip_x =
+            std::max(edge_x, static_cast<float>(surface.width) - edge_x - card_w);
+        const float tip_x = std::clamp(std::round(anchor_cx - static_cast<float>(card_w) * 0.5f),
+                                       edge_x, max_tip_x);
+
+        // Soft SDF drop shadow behind tooltip popover.
+        {
+          const float sh_off_y = sx(3.0f);
+          const float spread = sx(7.0f);
+          const float cx = tip_x + static_cast<float>(card_w) * 0.5f;
+          const float cy = tip_y + sh_off_y + static_cast<float>(card_h) * 0.5f;
+          const float hx = static_cast<float>(card_w) * 0.5f;
+          const float hy = static_cast<float>(card_h) * 0.5f;
+
+          const int sx0 = std::max(0, static_cast<int>(std::floor(tip_x - spread)));
+          const int sy0 = std::max(0, static_cast<int>(std::floor(tip_y + sh_off_y - spread)));
+          const int sx1 =
+              std::min(surface.width, static_cast<int>(std::ceil(tip_x + card_w + spread)));
+          const int sy1 = std::min(surface.height,
+                                   static_cast<int>(std::ceil(tip_y + sh_off_y + card_h + spread)));
+          for (int py = sy0; py < sy1; ++py) {
+            uint32_t* row = surface.pixels + static_cast<size_t>(py) * surface.width;
+            const float fy = static_cast<float>(py) + 0.5f;
+            for (int px = sx0; px < sx1; ++px) {
+              const float fx = static_cast<float>(px) + 0.5f;
+              const float d = sdf_rounded_box(fx, fy, cx, cy, hx, hy, radius);
+              if (d < spread) {
+                const float falloff = clamp01(1.0f - std::max(d, 0.0f) / spread);
+                blend_pixel_opaque(row[px], rgb(0, 0, 0), falloff * falloff * 0.50f * tip_alpha);
+              }
+            }
+          }
+        }
+
+        // Composite rounded tooltip card onto studio surface with opacity fade.
+        {
+          const int ix = static_cast<int>(std::lround(tip_x));
+          const int iy = static_cast<int>(std::lround(tip_y));
+          const float cx = static_cast<float>(card_w) * 0.5f;
+          const float cy = static_cast<float>(card_h) * 0.5f;
+          const float hx = cx;
+          const float hy = cy;
+
+          for (int ly = 0; ly < card_h; ++ly) {
+            const int dy_px = iy + ly;
+            if (dy_px < 0 || dy_px >= surface.height) continue;
+            uint32_t* dst_row = surface.pixels + static_cast<size_t>(dy_px) * surface.width;
+            const uint32_t* src_row =
+                impl_->tooltip_card_scratch.pixels + static_cast<size_t>(ly) * card_w;
+            const float fy = static_cast<float>(ly) + 0.5f;
+            for (int lx = 0; lx < card_w; ++lx) {
+              const int dx_px = ix + lx;
+              if (dx_px < 0 || dx_px >= surface.width) continue;
+              const float fx = static_cast<float>(lx) + 0.5f;
+              const float d = sdf_rounded_box(fx, fy, cx, cy, hx, hy, radius);
+              const float cov = clamp01(0.5f - d) * tip_alpha;
+              if (cov <= 0.0f) continue;
+              const uint32_t spx = src_row[lx];
+              const Color sc =
+                  rgb(static_cast<uint8_t>((spx >> 16) & 0xFFu),
+                      static_cast<uint8_t>((spx >> 8) & 0xFFu), static_cast<uint8_t>(spx & 0xFFu));
+              blend_pixel_opaque(dst_row[dx_px], sc, cov);
+            }
+          }
+        }
+
+        // Crisp anti-aliased pointer caret seamlessly merged with the card border.
+        {
+          const float caret_h = sx(5.0f);
+          const float caret_hw = sx(5.5f);
+          const float caret_cx = std::clamp(anchor_cx, tip_x + sx(14.0f),
+                                            tip_x + static_cast<float>(card_w) - sx(14.0f));
+          const float base_y =
+              place_above ? (tip_y + static_cast<float>(card_h) - border_w) : (tip_y + border_w);
+          const int y0 =
+              std::max(0, static_cast<int>(std::floor(place_above ? (base_y - 0.5f)
+                                                                  : (base_y - caret_h - 1.5f))));
+          const int y1 = std::min(surface.height,
+                                  static_cast<int>(std::ceil(place_above ? (base_y + caret_h + 1.5f)
+                                                                         : (base_y + 0.5f))));
+          const int x0 = std::max(0, static_cast<int>(std::floor(caret_cx - caret_hw - 1.5f)));
+          const int x1 =
+              std::min(surface.width, static_cast<int>(std::ceil(caret_cx + caret_hw + 1.5f)));
+
+          for (int py = y0; py < y1; ++py) {
+            uint32_t* row = surface.pixels + static_cast<size_t>(py) * surface.width;
+            const float fy = static_cast<float>(py) + 0.5f;
+            const float dist_from_base = place_above ? (fy - base_y) : (base_y - fy);
+            if (dist_from_base < -0.5f || dist_from_base > caret_h + 1.0f) continue;
+
+            const float t = clamp01(dist_from_base / caret_h);
+            const float half_span = caret_hw * (1.0f - t);
+            const float edge_slope = std::sqrt(caret_hw * caret_hw + caret_h * caret_h) / caret_h;
+            const float border_span = border_w * edge_slope;
+
+            for (int px = x0; px < x1; ++px) {
+              const float fx = static_cast<float>(px) + 0.5f;
+              const float adx = std::fabs(fx - caret_cx);
+              const float d_outer = (adx - half_span) / edge_slope;
+              const float d_tip = dist_from_base - caret_h;
+              const float d = std::max(d_outer, d_tip);
+              if (d > 1.0f) continue;
+
+              const float outer_cov = clamp01(0.5f - d);
+              if (outer_cov <= 0.0f) continue;
+
+              const float inner_cov = clamp01(0.5f - (d_outer + border_w));
+              if (dist_from_base < border_w && adx < half_span - border_span * 0.5f) {
+                blend_pixel_opaque(row[px], kTooltipBg, outer_cov * tip_alpha);
+              } else {
+                if (inner_cov > 0.0f) {
+                  blend_pixel_opaque(row[px], kTooltipBg, inner_cov * tip_alpha);
+                }
+                const float bd_cov = clamp01(outer_cov - inner_cov);
+                if (bd_cov > 0.0f) {
+                  blend_pixel_opaque(row[px], kTooltipBorder, bd_cov * tip_alpha);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (out_tooltips != nullptr) {
+    *out_tooltips = std::move(local_tips);
   }
 
   // CRITICAL 32-bit DIB ALPHA RULE: GDI DrawTextW zeroes the high alpha byte.
@@ -1466,6 +1982,16 @@ ControlId UiRenderer::hit_test(const std::vector<UiHitRegion>& regions, float x,
     }
   }
   return ControlId::None;
+}
+
+TooltipTarget UiRenderer::hit_test_tooltip(const std::vector<UiTooltipRegion>& regions, float x,
+                                           float y) {
+  for (auto it = regions.rbegin(); it != regions.rend(); ++it) {
+    if (it->bounds.contains(x, y)) {
+      return it->target;
+    }
+  }
+  return TooltipTarget::None;
 }
 
 // ============================================================================

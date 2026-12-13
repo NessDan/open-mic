@@ -21,6 +21,9 @@ constexpr UINT kMsgUpdateTray = WM_APP + 102;
 constexpr UINT_PTR kTimerUiRefresh = 1;
 constexpr UINT kRefreshIntervalMs = 33;
 constexpr uint64_t kToastDurationMs = 4500;
+constexpr uint64_t kTooltipDelayMs = 170;
+constexpr uint64_t kTooltipWarmWindowMs = 320;
+constexpr float kTooltipFadeMs = 140.0f;
 constexpr UINT kTrayIconId = 1;
 
 enum MenuCmd : UINT {
@@ -258,11 +261,15 @@ struct AppWindow::Impl {
   UiRenderer renderer;
   DibSurface surface;
   std::vector<UiHitRegion> hit_regions;
+  std::vector<UiTooltipRegion> tooltip_regions;
   float dpi_scale = 1.0f;
   bool visible = false;
   bool mouse_tracked = false;
   ControlId hovered_control = ControlId::None;
   ControlId active_drag_control = ControlId::None;
+  TooltipTarget hovered_tooltip = TooltipTarget::None;
+  uint64_t tooltip_hover_since_ms = 0;
+  uint64_t tooltip_last_shown_ms = 0;
 
   HICON icon_listening = nullptr;
   HICON icon_tx = nullptr;
@@ -438,8 +445,23 @@ struct AppWindow::Impl {
 
     vm.hovered_control = hovered_control;
     vm.active_drag_control = active_drag_control;
+    vm.hovered_tooltip = hovered_tooltip;
 
-    renderer.render_studio(surface, vm, dpi_scale, &hit_regions);
+    float tip_opacity = 0.0f;
+    if (hovered_tooltip != TooltipTarget::None && active_drag_control == ControlId::None &&
+        !vm.capturing_ptt_key && !vm.capturing_mute_key) {
+      if (now_ms >= tooltip_hover_since_ms + kTooltipDelayMs) {
+        const float elapsed =
+            static_cast<float>(now_ms - (tooltip_hover_since_ms + kTooltipDelayMs));
+        const float t = clamp01(elapsed / kTooltipFadeMs);
+        const float inv = 1.0f - t;
+        tip_opacity = 1.0f - inv * inv * inv;  // 140 ms cubic ease-out
+        tooltip_last_shown_ms = now_ms;
+      }
+    }
+    vm.tooltip_opacity = tip_opacity;
+
+    renderer.render_studio(surface, vm, dpi_scale, &hit_regions, &tooltip_regions);
     InvalidateRect(hwnd, nullptr, FALSE);
   }
 
@@ -711,12 +733,17 @@ struct AppWindow::Impl {
     visible = false;
     hovered_control = ControlId::None;
     active_drag_control = ControlId::None;
+    hovered_tooltip = TooltipTarget::None;
+    tooltip_hover_since_ms = 0;
+    tooltip_last_shown_ms = 0;
     mouse_tracked = false;
     if (GetCapture() == hwnd) {
       ReleaseCapture();
     }
     surface.destroy();
     hit_regions.clear();
+    tooltip_regions.clear();
+    renderer.release_caches();
     trim_working_set();
   }
 
@@ -770,8 +797,22 @@ struct AppWindow::Impl {
           return 0;
         }
         const ControlId hit = UiRenderer::hit_test(hit_regions, mx, my);
-        if (hit != hovered_control) {
+        const TooltipTarget tip_hit = UiRenderer::hit_test_tooltip(tooltip_regions, mx, my);
+        const bool control_changed = (hit != hovered_control);
+        const bool tooltip_changed = (tip_hit != hovered_tooltip);
+        if (control_changed) {
           hovered_control = hit;
+        }
+        if (tooltip_changed) {
+          const uint64_t now_ms = GetTickCount64();
+          const bool warm = (tooltip_last_shown_ms != 0 &&
+                             (now_ms - tooltip_last_shown_ms) <= kTooltipWarmWindowMs);
+          hovered_tooltip = tip_hit;
+          if (tip_hit != TooltipTarget::None) {
+            tooltip_hover_since_ms = warm ? (now_ms - kTooltipDelayMs) : now_ms;
+          }
+        }
+        if (control_changed || tooltip_changed) {
           render_frame();
         }
         return 0;
@@ -779,8 +820,9 @@ struct AppWindow::Impl {
 
       case WM_MOUSELEAVE:
         mouse_tracked = false;
-        if (hovered_control != ControlId::None) {
+        if (hovered_control != ControlId::None || hovered_tooltip != TooltipTarget::None) {
           hovered_control = ControlId::None;
+          hovered_tooltip = TooltipTarget::None;
           render_frame();
         }
         return 0;
@@ -1124,6 +1166,8 @@ void AppWindow::destroy() {
   }
   impl_->surface.destroy();
   impl_->hit_regions.clear();
+  impl_->tooltip_regions.clear();
+  impl_->renderer.release_caches();
   impl_->free_icons();
   impl_->visible = false;
   impl_->telemetry = nullptr;

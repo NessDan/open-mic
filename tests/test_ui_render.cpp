@@ -25,6 +25,26 @@ constexpr std::array<ControlId, 24> kAllInteractiveControls = {
     ControlId::HudModeCycleBtn,      ControlId::HudCornerCycleBtn, ControlId::StartupToggle,
 };
 
+constexpr std::array<TooltipTarget, 33> kAllTooltipTargets = {
+    TooltipTarget::MuteToggleBtn,       TooltipTarget::AutoCalibrateBtn,
+    TooltipTarget::OpenThresholdSlider, TooltipTarget::CloseThresholdSlider,
+    TooltipTarget::VadModeToggle,       TooltipTarget::HoldMsSlider,
+    TooltipTarget::ClickFilterSlider,   TooltipTarget::DeviceCycleBtn,
+    TooltipTarget::ChannelCycleBtn,     TooltipTarget::PttKeyBindBtn,
+    TooltipTarget::PttF13Btn,           TooltipTarget::BindInGameBtn,
+    TooltipTarget::MuteKeyBindBtn,      TooltipTarget::SameAsPttBtn,
+    TooltipTarget::SwallowKeyToggle,    TooltipTarget::ChatGuardToggle,
+    TooltipTarget::FocusScopeToggle,    TooltipTarget::AddFocusedGameBtn,
+    TooltipTarget::CueVolumeSlider,     TooltipTarget::TestSoundBtn,
+    TooltipTarget::PttClickCueToggle,   TooltipTarget::HudModeCycleBtn,
+    TooltipTarget::HudCornerCycleBtn,   TooltipTarget::StartupToggle,
+    TooltipTarget::HeaderStatePill,     TooltipTarget::HeaderScopeReadout,
+    TooltipTarget::ClickFilteredBadge,  TooltipTarget::VoiceConfidenceBadge,
+    TooltipTarget::NoiseFloorBadge,     TooltipTarget::CurrentDbReadout,
+    TooltipTarget::OscilloscopePlot,    TooltipTarget::LevelMeterStrip,
+    TooltipTarget::ActiveTargetsBox,
+};
+
 bool rects_overlap(const RectF& a, const RectF& b) {
   return (a.x < b.x + b.w) && (a.x + a.w > b.x) && (a.y < b.y + b.h) && (a.y + a.h > b.y);
 }
@@ -337,4 +357,200 @@ void run_ui_render_tests() {
   verify_hud_pill(renderer, true, false, L"muted", preview_dir, true);
   verify_hud_pill(renderer, false, true, L"transmitting", preview_dir, false);
   verify_hud_pill(renderer, false, false, L"listening", preview_dir, false);
+
+  // Verify tooltips across all 33 interactive + passive elements, edge clamping, hiding, and
+  // automated glyph-ink centering symmetry (<= 2 px drift).
+  {
+    for (TooltipTarget t : kAllTooltipTargets) {
+      const TooltipCopy copy = UiRenderer::tooltip_copy_for(t);
+      TEST_ASSERT(copy.title != nullptr && std::wcslen(copy.title) >= 4);
+      TEST_ASSERT(copy.body != nullptr && std::wcslen(copy.body) >= 20);
+    }
+    for (ControlId id : kAllInteractiveControls) {
+      TEST_ASSERT(UiRenderer::control_to_tooltip(id) != TooltipTarget::None);
+    }
+
+    // 1. All 33 tooltip regions emitted when click_rejected == true (32 when false), zero overlap.
+    DibSurface base_surf;
+    TEST_ASSERT(base_surf.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight));
+    UiViewModel base_vm = make_listening_vm();
+    base_vm.hovered_control = ControlId::None;
+    base_vm.hovered_tooltip = TooltipTarget::None;
+
+    std::vector<UiHitRegion> hit_regions;
+    std::vector<UiTooltipRegion> tip_regions;
+    renderer.render_studio(base_surf, base_vm, 1.0f, &hit_regions, &tip_regions);
+    TEST_ASSERT_MSG(tip_regions.size() == kAllTooltipTargets.size(),
+                    "Expected 33 tooltip regions when ClickFilteredBadge is visible");
+
+    std::set<int> seen_tips;
+    for (const auto& tr : tip_regions) {
+      TEST_ASSERT(tr.target != TooltipTarget::None);
+      TEST_ASSERT(seen_tips.insert(static_cast<int>(tr.target)).second);
+      TEST_ASSERT(tr.bounds.w > 0.0f && tr.bounds.h > 0.0f);
+      TEST_ASSERT(tr.bounds.x >= 0.0f && tr.bounds.y >= 0.0f);
+      TEST_ASSERT(tr.bounds.x + tr.bounds.w <= static_cast<float>(UiRenderer::kLogicalWidth));
+      TEST_ASSERT(tr.bounds.y + tr.bounds.h <= static_cast<float>(UiRenderer::kLogicalHeight));
+      const float cx = tr.bounds.x + tr.bounds.w * 0.5f;
+      const float cy = tr.bounds.y + tr.bounds.h * 0.5f;
+      TEST_ASSERT(UiRenderer::hit_test_tooltip(tip_regions, cx, cy) == tr.target);
+    }
+    for (size_t i = 0; i < tip_regions.size(); ++i) {
+      for (size_t j = i + 1; j < tip_regions.size(); ++j) {
+        TEST_ASSERT_MSG(!rects_overlap(tip_regions[i].bounds, tip_regions[j].bounds),
+                        "Tooltip hit regions must not overlap");
+      }
+    }
+
+    // Without ClickFilteredBadge -> 32 tooltip regions.
+    UiViewModel no_click_vm = base_vm;
+    no_click_vm.click_rejected = false;
+    std::vector<UiTooltipRegion> tip_regions_32;
+    renderer.render_studio(base_surf, no_click_vm, 1.0f, nullptr, &tip_regions_32);
+    TEST_ASSERT(tip_regions_32.size() == kAllTooltipTargets.size() - 1);
+
+    // Re-render baseline for pixel diff checks.
+    renderer.render_studio(base_surf, base_vm, 1.0f);
+
+    // 2. Hidden states must match baseline pixel-for-pixel.
+    DibSurface test_surf;
+    TEST_ASSERT(test_surf.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight));
+    const size_t byte_count =
+        static_cast<size_t>(base_surf.width) * static_cast<size_t>(base_surf.height) * 4u;
+
+    {
+      UiViewModel zero_alpha_vm = base_vm;
+      zero_alpha_vm.hovered_tooltip = TooltipTarget::SwallowKeyToggle;
+      zero_alpha_vm.tooltip_opacity = 0.0f;
+      renderer.render_studio(test_surf, zero_alpha_vm, 1.0f);
+      TEST_ASSERT(std::memcmp(base_surf.pixels, test_surf.pixels, byte_count) == 0);
+    }
+    {
+      UiViewModel dragging_vm = base_vm;
+      dragging_vm.hovered_tooltip = TooltipTarget::SwallowKeyToggle;
+      dragging_vm.active_drag_control = ControlId::OpenThresholdSlider;
+      dragging_vm.tooltip_opacity = 1.0f;
+      renderer.render_studio(test_surf, dragging_vm, 1.0f);
+      // With drag active, SwallowKeyToggle's tooltip region above row 2 must stay clean.
+      UiViewModel drag_no_tip = dragging_vm;
+      drag_no_tip.hovered_tooltip = TooltipTarget::None;
+      DibSurface drag_ref;
+      TEST_ASSERT(drag_ref.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight));
+      renderer.render_studio(drag_ref, drag_no_tip, 1.0f);
+      TEST_ASSERT(std::memcmp(drag_ref.pixels, test_surf.pixels, byte_count) == 0);
+    }
+
+    // 3. Render tooltip over top-edge (MuteToggleBtn -> flips below), right-edge (ChatGuardToggle),
+    // bottom-edge (StartupToggle), passive badge (VoiceConfidenceBadge), and SwallowKeyToggle.
+    const std::array<TooltipTarget, 5> kEdgeTargets = {
+        TooltipTarget::MuteToggleBtn,    TooltipTarget::ChatGuardToggle,
+        TooltipTarget::StartupToggle,    TooltipTarget::VoiceConfidenceBadge,
+        TooltipTarget::SwallowKeyToggle,
+    };
+    for (TooltipTarget target : kEdgeTargets) {
+      UiViewModel tip_vm = base_vm;
+      tip_vm.hovered_tooltip = target;
+      tip_vm.tooltip_opacity = 1.0f;
+      renderer.render_studio(test_surf, tip_vm, 1.0f);
+
+      size_t changed_px = 0;
+      size_t non_opaque = 0;
+      const size_t total = static_cast<size_t>(test_surf.width) * test_surf.height;
+      for (size_t i = 0; i < total; ++i) {
+        if ((test_surf.pixels[i] >> 24) != 0xFFu) ++non_opaque;
+        if (test_surf.pixels[i] != base_surf.pixels[i]) ++changed_px;
+      }
+      TEST_ASSERT_MSG(non_opaque == 0, "Tooltip render must keep all studio pixels opaque 0xFF");
+      TEST_ASSERT_MSG(changed_px > 2500, "Rendered tooltip popover must visibly paint card pixels");
+    }
+
+    // 4. Automated Optical Centering / Ink-Symmetry Check on SwallowKeyToggle tooltip card:
+    // Locate the exact tooltip border box (rgb(0x56, 0x56, 0x50)) and verify rendered text ink
+    // inside the card has symmetric top/bottom and left/right padding within <= 2 px!
+    {
+      UiViewModel tip_vm = base_vm;
+      tip_vm.hovered_tooltip = TooltipTarget::SwallowKeyToggle;
+      tip_vm.tooltip_opacity = 1.0f;
+      renderer.render_studio(test_surf, tip_vm, 1.0f);
+
+      const uint32_t kBorderColor = 0xFF565650u;
+      int card_min_x = test_surf.width;
+      int card_max_x = -1;
+      int card_min_y = test_surf.height;
+      int card_max_y = -1;
+      // Find contiguous horizontal border runs (width >= 100 px) to exclude the tiny caret tip.
+      for (int y = 0; y < test_surf.height; ++y) {
+        const uint32_t* row = test_surf.pixels + static_cast<size_t>(y) * test_surf.width;
+        const uint32_t* brow = base_surf.pixels + static_cast<size_t>(y) * base_surf.width;
+        int run_start = -1;
+        int run_len = 0;
+        for (int x = 0; x < test_surf.width; ++x) {
+          if (row[x] == kBorderColor && row[x] != brow[x]) {
+            if (run_start < 0) run_start = x;
+            ++run_len;
+          } else {
+            if (run_len >= 100) {
+              card_min_y = std::min(card_min_y, y);
+              card_max_y = std::max(card_max_y, y);
+            }
+            run_start = -1;
+            run_len = 0;
+          }
+        }
+      }
+      for (int x = 0; x < test_surf.width; ++x) {
+        int vrun = 0;
+        for (int y = card_min_y; y <= card_max_y && y < test_surf.height; ++y) {
+          const uint32_t px = test_surf.pixels[static_cast<size_t>(y) * test_surf.width + x];
+          const uint32_t bpx = base_surf.pixels[static_cast<size_t>(y) * base_surf.width + x];
+          if (px == kBorderColor && px != bpx) {
+            ++vrun;
+          }
+        }
+        if (vrun >= 20) {
+          card_min_x = std::min(card_min_x, x);
+          card_max_x = std::max(card_max_x, x);
+        }
+      }
+
+      TEST_ASSERT(card_max_x - card_min_x > 160);
+      TEST_ASSERT(card_max_y - card_min_y > 30);
+
+      // Scan strictly inside the 1px border for bright text ink (any RGB channel >= 0x60).
+      int ink_min_x = card_max_x;
+      int ink_max_x = card_min_x;
+      int ink_min_y = card_max_y;
+      int ink_max_y = card_min_y;
+      for (int y = card_min_y + 2; y <= card_max_y - 2; ++y) {
+        const uint32_t* row = test_surf.pixels + static_cast<size_t>(y) * test_surf.width;
+        for (int x = card_min_x + 2; x <= card_max_x - 2; ++x) {
+          const uint32_t r = (row[x] >> 16) & 0xFFu;
+          const uint32_t g = (row[x] >> 8) & 0xFFu;
+          const uint32_t b = row[x] & 0xFFu;
+          if (r >= 0x60u || g >= 0x60u || b >= 0x60u) {
+            ink_min_x = std::min(ink_min_x, x);
+            ink_max_x = std::max(ink_max_x, x);
+            ink_min_y = std::min(ink_min_y, y);
+            ink_max_y = std::max(ink_max_y, y);
+          }
+        }
+      }
+
+      const int pad_top = ink_min_y - card_min_y;
+      const int pad_bottom = card_max_y - ink_max_y;
+      const int pad_left = ink_min_x - card_min_x;
+      const int pad_right = card_max_x - ink_max_x;
+      TEST_ASSERT(pad_top >= 7 && pad_bottom >= 7);
+      TEST_ASSERT(pad_left >= 10 && pad_right >= 10);
+      TEST_ASSERT_MSG(std::abs(pad_top - pad_bottom) <= 2,
+                      "Tooltip vertical ink padding must stay symmetric within <= 2 px");
+      TEST_ASSERT_MSG(std::abs(pad_left - pad_right) <= 2,
+                      "Tooltip horizontal ink padding must stay symmetric within <= 2 px");
+    }
+
+    // Verify release_caches cleanly frees internal scratch buffers without breaking future renders.
+    renderer.release_caches();
+    renderer.render_studio(test_surf, base_vm, 1.0f);
+    TEST_ASSERT(std::memcmp(base_surf.pixels, test_surf.pixels, byte_count) == 0);
+  }
 }

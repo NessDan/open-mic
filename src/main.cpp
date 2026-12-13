@@ -254,6 +254,37 @@ int run_render_preview(const std::wstring& output_dir) {
     }
   }
 
+  // 3b & 3c. Studio Hover Tooltip Previews (Swallow Key & Chat Guard).
+  {
+    UiViewModel vm = make_preview_base_vm();
+    vm.current_db = -51.4f;
+    vm.peak_db = -39.0f;
+    vm.voice_confidence = 0.14f;
+    vm.click_rejected = true;
+    for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
+      const float t = static_cast<float>(i);
+      vm.waveform_db[i] = -55.0f + 2.2f * std::sin(t * 0.17f) + 1.1f * std::cos(t * 0.43f);
+    }
+
+    vm.hovered_control = ControlId::SwallowKeyToggle;
+    vm.hovered_tooltip = TooltipTarget::SwallowKeyToggle;
+    vm.tooltip_opacity = 1.0f;
+    renderer.render_studio(studio_surface, vm, 1.0f);
+    if (!UiRenderer::save_dib_to_png(studio_surface,
+                                     (dir / L"studio_tooltip_swallow.png").wstring())) {
+      return 1;
+    }
+
+    vm.hovered_control = ControlId::ChatGuardToggle;
+    vm.hovered_tooltip = TooltipTarget::ChatGuardToggle;
+    vm.tooltip_opacity = 1.0f;
+    renderer.render_studio(studio_surface, vm, 1.0f);
+    if (!UiRenderer::save_dib_to_png(studio_surface,
+                                     (dir / L"studio_tooltip_chat_guard.png").wstring())) {
+      return 1;
+    }
+  }
+
   studio_surface.destroy();
 
   // 4 & 5. HUD Overlay Pills (164x36 premultiplied ARGB).

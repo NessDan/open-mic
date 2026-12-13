@@ -94,6 +94,45 @@ enum class ControlId : int {
   StartupToggle,
 };
 
+enum class TooltipTarget : int {
+  None = 0,
+  // Interactive controls (24)
+  MuteToggleBtn,
+  AutoCalibrateBtn,
+  OpenThresholdSlider,
+  CloseThresholdSlider,
+  VadModeToggle,
+  HoldMsSlider,
+  ClickFilterSlider,
+  DeviceCycleBtn,
+  ChannelCycleBtn,
+  PttKeyBindBtn,
+  PttF13Btn,
+  BindInGameBtn,
+  MuteKeyBindBtn,
+  SameAsPttBtn,
+  SwallowKeyToggle,
+  ChatGuardToggle,
+  FocusScopeToggle,
+  AddFocusedGameBtn,
+  CueVolumeSlider,
+  TestSoundBtn,
+  PttClickCueToggle,
+  HudModeCycleBtn,
+  HudCornerCycleBtn,
+  StartupToggle,
+  // Passive telemetry & status elements (9)
+  HeaderStatePill,
+  HeaderScopeReadout,
+  ClickFilteredBadge,
+  VoiceConfidenceBadge,
+  NoiseFloorBadge,
+  CurrentDbReadout,
+  OscilloscopePlot,
+  LevelMeterStrip,
+  ActiveTargetsBox,
+};
+
 struct RectF {
   float x = 0.0f;
   float y = 0.0f;
@@ -108,6 +147,16 @@ struct RectF {
 struct UiHitRegion {
   ControlId id = ControlId::None;
   RectF bounds{};
+};
+
+struct UiTooltipRegion {
+  TooltipTarget target = TooltipTarget::None;
+  RectF bounds{};
+};
+
+struct TooltipCopy {
+  const wchar_t* title = L"";
+  const wchar_t* body = L"";
 };
 
 struct UiViewModel {
@@ -136,6 +185,8 @@ struct UiViewModel {
 
   ControlId hovered_control = ControlId::None;
   ControlId active_drag_control = ControlId::None;
+  TooltipTarget hovered_tooltip = TooltipTarget::None;
+  float tooltip_opacity = 1.0f;
   bool capturing_ptt_key = false;
   bool capturing_mute_key = false;
   std::wstring status_toast;
@@ -155,10 +206,16 @@ class UiRenderer {
   UiRenderer& operator=(const UiRenderer&) = delete;
 
   void render_studio(DibSurface& surface, const UiViewModel& vm, float dpi_scale,
-                     std::vector<UiHitRegion>* out_regions = nullptr);
+                     std::vector<UiHitRegion>* out_regions = nullptr,
+                     std::vector<UiTooltipRegion>* out_tooltips = nullptr);
   void render_hud_pill(DibSurface& surface, bool muted, bool transmitting, float dpi_scale);
+  void release_caches();
 
   static ControlId hit_test(const std::vector<UiHitRegion>& regions, float x, float y);
+  static TooltipTarget hit_test_tooltip(const std::vector<UiTooltipRegion>& regions, float x,
+                                        float y);
+  static TooltipTarget control_to_tooltip(ControlId id);
+  static TooltipCopy tooltip_copy_for(TooltipTarget target);
   static bool save_dib_to_png(const DibSurface& surface, const std::wstring& path);
 
  private:
