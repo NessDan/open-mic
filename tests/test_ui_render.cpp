@@ -310,6 +310,28 @@ void verify_hud_pill(UiRenderer& renderer, bool muted, bool transmitting, const 
   TEST_ASSERT_MSG(opaque_interior_pixels > 2500, "HUD pill must have visible interior fill");
   TEST_ASSERT_MSG(text_or_dot_full_alpha > 40, "HUD pill must have crisp full-alpha dot/text");
 
+  // Automated 1:1 vertical glyph-ink optical centering check on MIC MUTED HUD pill (<= 2 px).
+  if (muted && !transmitting) {
+    int ink_min_y = h;
+    int ink_max_y = -1;
+    for (int y = 4; y <= h - 5; ++y) {
+      const uint32_t* row = pill.pixels + static_cast<size_t>(y) * static_cast<size_t>(w);
+      for (int x = 32; x <= w - 8; ++x) {
+        const uint32_t g = (row[x] >> 8) & 0xFFu;
+        if (g >= 0x40u) {
+          ink_min_y = std::min(ink_min_y, y);
+          ink_max_y = std::max(ink_max_y, y);
+        }
+      }
+    }
+    TEST_ASSERT_MSG(ink_max_y >= ink_min_y && (ink_max_y - ink_min_y + 1) >= 6,
+                    "MIC MUTED HUD pill must render visible glyph ink");
+    const int pad_top = ink_min_y;
+    const int pad_bottom = (h - 1) - ink_max_y;
+    TEST_ASSERT_MSG(std::abs(pad_top - pad_bottom) <= 2,
+                    "MIC MUTED HUD pill text must be vertically centered within <= 2 px");
+  }
+
   const std::wstring temp_png = make_temp_png_path(tag);
   TEST_ASSERT(UiRenderer::save_dib_to_png(pill, temp_png));
   TEST_ASSERT(verify_png_file_header(temp_png));
@@ -566,6 +588,50 @@ void run_ui_render_tests() {
                       "Tooltip horizontal ink padding must stay symmetric within <= 2 px");
     }
 
+    // 4b. Automated 1:1 optical vertical centering check on Studio buttons (PttF13Btn,
+    // TestSoundBtn).
+    {
+      auto verify_button_vertical_centering = [&](ControlId target_id) {
+        RectF bounds{};
+        bool found = false;
+        for (const auto& hr : hit_regions) {
+          if (hr.id == target_id) {
+            bounds = hr.bounds;
+            found = true;
+            break;
+          }
+        }
+        TEST_ASSERT(found);
+        const int bx0 = static_cast<int>(std::lround(bounds.x));
+        const int by0 = static_cast<int>(std::lround(bounds.y));
+        const int bx1 = static_cast<int>(std::lround(bounds.x + bounds.w)) - 1;
+        const int by1 = static_cast<int>(std::lround(bounds.y + bounds.h)) - 1;
+
+        int ink_min_y = by1 + 1;
+        int ink_max_y = by0 - 1;
+        for (int y = by0 + 2; y <= by1 - 2; ++y) {
+          const uint32_t* row =
+              base_surf.pixels + static_cast<size_t>(y) * static_cast<size_t>(base_surf.width);
+          for (int x = bx0 + 2; x <= bx1 - 2; ++x) {
+            const uint32_t r = (row[x] >> 16) & 0xFFu;
+            if (r >= 0x70u) {
+              ink_min_y = std::min(ink_min_y, y);
+              ink_max_y = std::max(ink_max_y, y);
+            }
+          }
+        }
+        TEST_ASSERT_MSG(ink_max_y >= ink_min_y && (ink_max_y - ink_min_y + 1) >= 6,
+                        "Studio button must render visible glyph ink");
+        const int pad_top = ink_min_y - by0;
+        const int pad_bottom = by1 - ink_max_y;
+        TEST_ASSERT_MSG(std::abs(pad_top - pad_bottom) <= 2,
+                        "Studio button text must be vertically centered within <= 2 px");
+      };
+
+      verify_button_vertical_centering(ControlId::PttF13Btn);
+      verify_button_vertical_centering(ControlId::TestSoundBtn);
+    }
+
     // Verify release_caches cleanly frees internal scratch buffers without breaking future renders.
     renderer.release_caches();
     renderer.render_studio(test_surf, base_vm, 1.0f);
@@ -618,7 +684,7 @@ void run_ui_render_tests() {
       TEST_ASSERT_MSG(std::memcmp(cached_surf.pixels, ref_surf.pixels, byte_count) == 0,
                       "Hover state change must invalidate static chrome cache cleanly");
 
-      // Frame 4: show tooltip then hide tooltip -> background under tooltip must be restored.
+      // Frame 4: show tooltip then update live scope underneath to hit cached tooltip_card_scratch.
       UiViewModel vm4 = vm3;
       vm4.hovered_tooltip = TooltipTarget::SwallowKeyToggle;
       vm4.tooltip_opacity = 1.0f;
@@ -627,6 +693,17 @@ void run_ui_render_tests() {
       fresh_renderer_4.render_studio(ref_surf, vm4, 1.0f);
       TEST_ASSERT_MSG(std::memcmp(cached_surf.pixels, ref_surf.pixels, byte_count) == 0,
                       "Tooltip overlay render on cached surface must match fresh render");
+
+      UiViewModel vm4b = vm4;
+      vm4b.current_db = -27.4f;
+      vm4b.peak_db = -19.0f;
+      vm4b.waveform_write_idx = 47;
+      cached_renderer.render_studio(cached_surf, vm4b, 1.0f);
+      UiRenderer fresh_renderer_4b;
+      fresh_renderer_4b.render_studio(ref_surf, vm4b, 1.0f);
+      TEST_ASSERT_MSG(
+          std::memcmp(cached_surf.pixels, ref_surf.pixels, byte_count) == 0,
+          "Cached tooltip card reuse over live telemetry update must match fresh render");
 
       UiViewModel vm5 = vm2;
       vm5.hovered_control = ControlId::None;

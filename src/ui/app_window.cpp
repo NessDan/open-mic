@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 #include <vector>
 
 #include "openmic/ui_renderer.h"
@@ -641,6 +642,112 @@ struct AppWindow::Impl {
     }
   }
 
+  void apply_slider_wheel(ControlId id, int notches) {
+    if (notches == 0) return;
+    AppConfig cfg = snapshot_config();
+    const AppConfig before = cfg;
+
+    switch (id) {
+      case ControlId::OpenThresholdSlider: {
+        const float next =
+            std::round((cfg.open_threshold_db + static_cast<float>(notches) * 0.5f) * 2.0f) * 0.5f;
+        cfg.open_threshold_db = std::clamp(next, -58.0f, -4.0f);
+        if (cfg.close_threshold_db > cfg.open_threshold_db - 2.0f) {
+          cfg.close_threshold_db = std::max(-60.0f, cfg.open_threshold_db - 2.0f);
+        }
+        break;
+      }
+      case ControlId::CloseThresholdSlider: {
+        const float next =
+            std::round((cfg.close_threshold_db + static_cast<float>(notches) * 0.5f) * 2.0f) * 0.5f;
+        const float max_close = std::max(-60.0f, cfg.open_threshold_db - 2.0f);
+        cfg.close_threshold_db = std::clamp(next, -60.0f, max_close);
+        break;
+      }
+      case ControlId::HoldMsSlider:
+        cfg.hold_ms = std::clamp(cfg.hold_ms + notches * 10, 50, 1500);
+        break;
+      case ControlId::ClickFilterSlider:
+        cfg.attack_confirm_ms = std::clamp(cfg.attack_confirm_ms + notches, 0, 60);
+        break;
+      case ControlId::CueVolumeSlider:
+        cfg.cue_volume_pct = std::clamp(cfg.cue_volume_pct + notches * 5, 0, 100);
+        break;
+      default:
+        return;
+    }
+
+    if (!(cfg == before)) {
+      commit_config(cfg);
+      render_frame();
+    }
+  }
+
+  void handle_right_click(float mx, float my) {
+    const ControlId hit = UiRenderer::hit_test(hit_regions, mx, my);
+    const TooltipTarget tip_hit = UiRenderer::hit_test_tooltip(tooltip_regions, mx, my);
+    const AppConfig defaults{};
+    AppConfig cfg = snapshot_config();
+
+    switch (hit) {
+      case ControlId::OpenThresholdSlider: {
+        cfg.open_threshold_db = defaults.open_threshold_db;
+        if (cfg.close_threshold_db > cfg.open_threshold_db - 2.0f) {
+          cfg.close_threshold_db = std::max(-60.0f, cfg.open_threshold_db - 2.0f);
+        }
+        commit_config(cfg);
+        set_toast_internal(L"Reset Open Threshold to -36.0 dB");
+        render_frame();
+        return;
+      }
+      case ControlId::CloseThresholdSlider: {
+        const float max_close = std::max(-60.0f, cfg.open_threshold_db - 2.0f);
+        cfg.close_threshold_db = std::clamp(defaults.close_threshold_db, -60.0f, max_close);
+        commit_config(cfg);
+        wchar_t buf[64]{};
+        std::swprintf(buf, 64, L"Reset Close Threshold to %.1f dB", cfg.close_threshold_db);
+        set_toast_internal(buf);
+        render_frame();
+        return;
+      }
+      case ControlId::HoldMsSlider:
+        cfg.hold_ms = defaults.hold_ms;
+        commit_config(cfg);
+        set_toast_internal(L"Reset Hold Tail to 280 ms");
+        render_frame();
+        return;
+      case ControlId::ClickFilterSlider:
+        cfg.attack_confirm_ms = defaults.attack_confirm_ms;
+        commit_config(cfg);
+        set_toast_internal(L"Reset Click Filter to 15 ms");
+        render_frame();
+        return;
+      case ControlId::CueVolumeSlider:
+        cfg.cue_volume_pct = defaults.cue_volume_pct;
+        commit_config(cfg);
+        set_toast_internal(L"Reset Cue Volume to 75%");
+        render_frame();
+        return;
+      default:
+        break;
+    }
+
+    if (hit == ControlId::AddFocusedGameBtn || tip_hit == TooltipTarget::ActiveTargetsBox) {
+      if (cfg.target_games.size() > defaults.target_games.size()) {
+        const std::wstring removed = cfg.target_games.back();
+        cfg.target_games.pop_back();
+        commit_config(cfg);
+        set_toast_internal(L"Removed " + removed + L" from Target Games");
+        render_frame();
+      } else if (cfg.target_games != defaults.target_games) {
+        cfg.target_games = defaults.target_games;
+        commit_config(cfg);
+        set_toast_internal(L"Reset Target Games list to defaults");
+        render_frame();
+      }
+    }
+  }
+
   void handle_control_click(ControlId id) {
     switch (id) {
       case ControlId::MuteToggleBtn:
@@ -994,6 +1101,27 @@ struct AppWindow::Impl {
         }
         break;
 
+      case WM_RBUTTONDOWN: {
+        if (!visible || active_drag_control != ControlId::None) return 0;
+        const float mx = static_cast<float>(GET_X_LPARAM(lparam));
+        const float my = static_cast<float>(GET_Y_LPARAM(lparam));
+        handle_right_click(mx, my);
+        return 0;
+      }
+
+      case WM_MOUSEWHEEL: {
+        if (!visible || active_drag_control != ControlId::None) return 0;
+        POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        ScreenToClient(hwnd, &pt);
+        const ControlId hit =
+            UiRenderer::hit_test(hit_regions, static_cast<float>(pt.x), static_cast<float>(pt.y));
+        const int notches = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
+        if (notches != 0 && is_slider_control(hit)) {
+          apply_slider_wheel(hit, notches);
+        }
+        return 0;
+      }
+
       case WM_CAPTURECHANGED:
         if (active_drag_control != ControlId::None) {
           active_drag_control = ControlId::None;
@@ -1154,6 +1282,18 @@ bool AppWindow::create(HINSTANCE hinst, const AppConfig& initial_cfg, SharedTele
   impl_->icon_tx = create_procedural_tray_icon(TrayVisualState::Transmitting);
   impl_->icon_muted = create_procedural_tray_icon(TrayVisualState::Muted);
 
+  HICON app_icon_big = static_cast<HICON>(LoadImageW(impl_->hinst, MAKEINTRESOURCEW(101),
+                                                     IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+  if (app_icon_big == nullptr) {
+    app_icon_big = impl_->icon_listening;
+  }
+  HICON app_icon_small = static_cast<HICON>(LoadImageW(impl_->hinst, MAKEINTRESOURCEW(101),
+                                                       IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                                       GetSystemMetrics(SM_CYSMICON), LR_SHARED));
+  if (app_icon_small == nullptr) {
+    app_icon_small = impl_->icon_listening;
+  }
+
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(WNDCLASSEXW);
   if (!GetClassInfoExW(impl_->hinst, kStudioClassName, &wc)) {
@@ -1163,8 +1303,8 @@ bool AppWindow::create(HINSTANCE hinst, const AppConfig& initial_cfg, SharedTele
     wc.lpfnWndProc = Impl::static_wnd_proc;
     wc.hInstance = impl_->hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = impl_->icon_listening;
-    wc.hIconSm = impl_->icon_listening;
+    wc.hIcon = app_icon_big;
+    wc.hIconSm = app_icon_small;
     wc.lpszClassName = kStudioClassName;
     if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
       impl_->free_icons();
@@ -1220,9 +1360,11 @@ bool AppWindow::create(HINSTANCE hinst, const AppConfig& initial_cfg, SharedTele
   }
 
   apply_dark_titlebar_and_corners(hwnd);
-  if (impl_->icon_listening != nullptr) {
-    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(impl_->icon_listening));
-    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(impl_->icon_listening));
+  if (app_icon_big != nullptr) {
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(app_icon_big));
+  }
+  if (app_icon_small != nullptr) {
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app_icon_small));
   }
 
   const bool muted = telemetry.muted.load(std::memory_order_relaxed);

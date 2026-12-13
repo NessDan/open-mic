@@ -34,6 +34,7 @@
 #include "openmic/types.h"
 #include "openmic/ui_renderer.h"
 #include "openmic/vad.h"
+#include "openmic/version.h"
 
 namespace openmic {
 namespace {
@@ -41,6 +42,7 @@ namespace {
 constexpr wchar_t kInstanceMutexName[] = L"Local\\OpenMic_Instance_Mutex";
 constexpr wchar_t kShowWindowEventName[] = L"Local\\OpenMic_ShowWindow_Event";
 constexpr wchar_t kToggleMuteEventName[] = L"Local\\OpenMic_ToggleMute_Event";
+constexpr wchar_t kQuitAppEventName[] = L"Local\\OpenMic_Quit_Event";
 constexpr wchar_t kDispatchClassName[] = L"OpenMicDispatchWindowClass";
 
 constexpr UINT kMsgSyncHud = WM_APP + 1;
@@ -167,6 +169,121 @@ UiViewModel make_preview_base_vm() {
   return vm;
 }
 
+UiViewModel make_preview_listening_vm() {
+  UiViewModel vm = make_preview_base_vm();
+  vm.current_db = -51.4f;
+  vm.peak_db = -39.0f;
+  vm.voice_confidence = 0.14f;
+  vm.transmitting = false;
+  vm.muted = false;
+  vm.click_rejected = true;
+  for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
+    const float t = static_cast<float>(i);
+    float db = -55.0f + 2.2f * std::sin(t * 0.17f) + 1.1f * std::cos(t * 0.43f);
+    if (i == 196 || i == 197) {
+      db = -27.5f;
+    } else if (i == 198) {
+      db = -41.0f;
+    }
+    vm.waveform_db[i] = db;
+  }
+  return vm;
+}
+
+UiViewModel make_preview_transmitting_vm() {
+  UiViewModel vm = make_preview_base_vm();
+  vm.current_db = -21.8f;
+  vm.peak_db = -14.2f;
+  vm.voice_confidence = 0.94f;
+  vm.transmitting = true;
+  vm.muted = false;
+  for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
+    const float t = static_cast<float>(i);
+    float db = -54.0f;
+    if (i > 48 && i < 228) {
+      const float env = 0.5f + 0.5f * std::sin(t * 0.085f);
+      const float syllable = 0.5f + 0.5f * std::sin(t * 0.34f);
+      db = -44.0f + env * 22.0f + syllable * 8.5f;
+    } else {
+      db = -54.5f + 1.6f * std::sin(t * 0.21f);
+    }
+    vm.waveform_db[i] = std::clamp(db, -60.0f, -6.0f);
+  }
+  return vm;
+}
+
+UiViewModel make_preview_muted_vm() {
+  UiViewModel vm = make_preview_base_vm();
+  vm.current_db = -48.5f;
+  vm.peak_db = -43.0f;
+  vm.voice_confidence = 0.06f;
+  vm.transmitting = false;
+  vm.muted = true;
+  vm.status_toast = L"Mic muted \u2014 press V to unmute";
+  for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
+    const float t = static_cast<float>(i);
+    vm.waveform_db[i] = -52.5f + 3.0f * std::sin(t * 0.14f) + 1.4f * std::cos(t * 0.31f);
+  }
+  return vm;
+}
+
+UiViewModel make_preview_tooltip_vm(ControlId control, TooltipTarget tooltip) {
+  UiViewModel vm = make_preview_base_vm();
+  vm.current_db = -51.4f;
+  vm.peak_db = -39.0f;
+  vm.voice_confidence = 0.14f;
+  vm.click_rejected = true;
+  for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
+    const float t = static_cast<float>(i);
+    vm.waveform_db[i] = -55.0f + 2.2f * std::sin(t * 0.17f) + 1.1f * std::cos(t * 0.43f);
+  }
+  vm.hovered_control = control;
+  vm.hovered_tooltip = tooltip;
+  vm.tooltip_opacity = 1.0f;
+  return vm;
+}
+
+void composite_premul_onto_opaque(DibSurface& dst, const DibSurface& src, int dst_x, int dst_y) {
+  if (!dst.valid() || !src.valid()) {
+    return;
+  }
+  for (int sy = 0; sy < src.height; ++sy) {
+    const int dy = dst_y + sy;
+    if (dy < 0 || dy >= dst.height) {
+      continue;
+    }
+    const uint32_t* srow = src.pixels + static_cast<size_t>(sy) * static_cast<size_t>(src.width);
+    uint32_t* drow = dst.pixels + static_cast<size_t>(dy) * static_cast<size_t>(dst.width);
+    for (int sx = 0; sx < src.width; ++sx) {
+      const int dx = dst_x + sx;
+      if (dx < 0 || dx >= dst.width) {
+        continue;
+      }
+      const uint32_t spx = srow[sx];
+      const uint32_t sa = (spx >> 24) & 0xFFu;
+      if (sa == 0u) {
+        continue;
+      }
+      if (sa == 255u) {
+        drow[dx] = spx | 0xFF000000u;
+        continue;
+      }
+      const uint32_t dpx = drow[dx];
+      const uint32_t inv_a = 255u - sa;
+      const uint32_t sr = (spx >> 16) & 0xFFu;
+      const uint32_t sg = (spx >> 8) & 0xFFu;
+      const uint32_t sb = spx & 0xFFu;
+      const uint32_t dr = (dpx >> 16) & 0xFFu;
+      const uint32_t dg = (dpx >> 8) & 0xFFu;
+      const uint32_t db = dpx & 0xFFu;
+      const uint32_t out_r = std::min<uint32_t>(255u, sr + ((dr * inv_a + 127u) / 255u));
+      const uint32_t out_g = std::min<uint32_t>(255u, sg + ((dg * inv_a + 127u) / 255u));
+      const uint32_t out_b = std::min<uint32_t>(255u, sb + ((db * inv_a + 127u) / 255u));
+      drow[dx] = 0xFF000000u | (out_r << 16) | (out_g << 8) | out_b;
+    }
+  }
+}
+
 int run_render_preview(const std::wstring& output_dir) {
   std::error_code ec;
   std::filesystem::path dir(output_dir);
@@ -178,132 +295,136 @@ int run_render_preview(const std::wstring& output_dir) {
   }
 
   UiRenderer renderer;
-  DibSurface studio_surface;
-  if (!studio_surface.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight)) {
-    return 1;
-  }
+  const UiViewModel vm_listening = make_preview_listening_vm();
+  const UiViewModel vm_transmitting = make_preview_transmitting_vm();
+  const UiViewModel vm_muted = make_preview_muted_vm();
+  const UiViewModel vm_tooltip_swallow =
+      make_preview_tooltip_vm(ControlId::SwallowKeyToggle, TooltipTarget::SwallowKeyToggle);
+  const UiViewModel vm_tooltip_chat_guard =
+      make_preview_tooltip_vm(ControlId::ChatGuardToggle, TooltipTarget::ChatGuardToggle);
 
-  // 1. Studio Listening (with rejected keyboard click spike).
+  // 1.0x Studio previews (680x760).
   {
-    UiViewModel vm = make_preview_base_vm();
-    vm.current_db = -51.4f;
-    vm.peak_db = -39.0f;
-    vm.voice_confidence = 0.14f;
-    vm.transmitting = false;
-    vm.muted = false;
-    vm.click_rejected = true;
-    for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
-      const float t = static_cast<float>(i);
-      float db = -55.0f + 2.2f * std::sin(t * 0.17f) + 1.1f * std::cos(t * 0.43f);
-      if (i == 196 || i == 197) {
-        db = -27.5f;
-      } else if (i == 198) {
-        db = -41.0f;
-      }
-      vm.waveform_db[i] = db;
+    DibSurface studio_surface;
+    if (!studio_surface.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight)) {
+      return 1;
     }
-    renderer.render_studio(studio_surface, vm, 1.0f);
+
+    renderer.render_studio(studio_surface, vm_listening, 1.0f);
     if (!UiRenderer::save_dib_to_png(studio_surface, (dir / L"studio_listening.png").wstring())) {
       return 1;
     }
-  }
 
-  // 2. Studio Transmitting (active voice callout holding F13).
-  {
-    UiViewModel vm = make_preview_base_vm();
-    vm.current_db = -21.8f;
-    vm.peak_db = -14.2f;
-    vm.voice_confidence = 0.94f;
-    vm.transmitting = true;
-    vm.muted = false;
-    for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
-      const float t = static_cast<float>(i);
-      float db = -54.0f;
-      if (i > 48 && i < 228) {
-        const float env = 0.5f + 0.5f * std::sin(t * 0.085f);
-        const float syllable = 0.5f + 0.5f * std::sin(t * 0.34f);
-        db = -44.0f + env * 22.0f + syllable * 8.5f;
-      } else {
-        db = -54.5f + 1.6f * std::sin(t * 0.21f);
-      }
-      vm.waveform_db[i] = std::clamp(db, -60.0f, -6.0f);
-    }
-    renderer.render_studio(studio_surface, vm, 1.0f);
+    renderer.render_studio(studio_surface, vm_transmitting, 1.0f);
     if (!UiRenderer::save_dib_to_png(studio_surface,
                                      (dir / L"studio_transmitting.png").wstring())) {
       return 1;
     }
-  }
 
-  // 3. Studio Muted (crimson hardware state + toast).
-  {
-    UiViewModel vm = make_preview_base_vm();
-    vm.current_db = -48.5f;
-    vm.peak_db = -43.0f;
-    vm.voice_confidence = 0.06f;
-    vm.transmitting = false;
-    vm.muted = true;
-    vm.status_toast = L"Mic muted \u2014 press V to unmute";
-    for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
-      const float t = static_cast<float>(i);
-      vm.waveform_db[i] = -52.5f + 3.0f * std::sin(t * 0.14f) + 1.4f * std::cos(t * 0.31f);
-    }
-    renderer.render_studio(studio_surface, vm, 1.0f);
+    renderer.render_studio(studio_surface, vm_muted, 1.0f);
     if (!UiRenderer::save_dib_to_png(studio_surface, (dir / L"studio_muted.png").wstring())) {
       return 1;
     }
-  }
 
-  // 3b & 3c. Studio Hover Tooltip Previews (Swallow Key & Chat Guard).
-  {
-    UiViewModel vm = make_preview_base_vm();
-    vm.current_db = -51.4f;
-    vm.peak_db = -39.0f;
-    vm.voice_confidence = 0.14f;
-    vm.click_rejected = true;
-    for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
-      const float t = static_cast<float>(i);
-      vm.waveform_db[i] = -55.0f + 2.2f * std::sin(t * 0.17f) + 1.1f * std::cos(t * 0.43f);
-    }
-
-    vm.hovered_control = ControlId::SwallowKeyToggle;
-    vm.hovered_tooltip = TooltipTarget::SwallowKeyToggle;
-    vm.tooltip_opacity = 1.0f;
-    renderer.render_studio(studio_surface, vm, 1.0f);
+    renderer.render_studio(studio_surface, vm_tooltip_swallow, 1.0f);
     if (!UiRenderer::save_dib_to_png(studio_surface,
                                      (dir / L"studio_tooltip_swallow.png").wstring())) {
       return 1;
     }
 
-    vm.hovered_control = ControlId::ChatGuardToggle;
-    vm.hovered_tooltip = TooltipTarget::ChatGuardToggle;
-    vm.tooltip_opacity = 1.0f;
-    renderer.render_studio(studio_surface, vm, 1.0f);
+    renderer.render_studio(studio_surface, vm_tooltip_chat_guard, 1.0f);
     if (!UiRenderer::save_dib_to_png(studio_surface,
                                      (dir / L"studio_tooltip_chat_guard.png").wstring())) {
       return 1;
     }
   }
 
-  studio_surface.destroy();
+  // 1.0x HUD Overlay Pills (164x36 premultiplied ARGB).
+  {
+    DibSurface hud_surface;
+    if (!hud_surface.create(164, 36)) {
+      return 1;
+    }
 
-  // 4 & 5. HUD Overlay Pills (164x36 premultiplied ARGB).
-  DibSurface hud_surface;
-  if (!hud_surface.create(164, 36)) {
-    return 1;
+    renderer.render_hud_pill(hud_surface, /*muted=*/true, /*transmitting=*/false, 1.0f);
+    if (!UiRenderer::save_dib_to_png(hud_surface, (dir / L"hud_muted.png").wstring())) {
+      return 1;
+    }
+
+    renderer.render_hud_pill(hud_surface, /*muted=*/false, /*transmitting=*/true, 1.0f);
+    if (!UiRenderer::save_dib_to_png(hud_surface, (dir / L"hud_transmitting.png").wstring())) {
+      return 1;
+    }
   }
 
-  renderer.render_hud_pill(hud_surface, /*muted=*/true, /*transmitting=*/false, 1.0f);
-  if (!UiRenderer::save_dib_to_png(hud_surface, (dir / L"hud_muted.png").wstring())) {
-    return 1;
+  // 2.0x HiDPI Studio showcase screenshots (1360x1520).
+  {
+    DibSurface studio_surface_2x;
+    if (!studio_surface_2x.create(UiRenderer::kLogicalWidth * 2, UiRenderer::kLogicalHeight * 2)) {
+      return 1;
+    }
+
+    renderer.render_studio(studio_surface_2x, vm_transmitting, 2.0f);
+    if (!UiRenderer::save_dib_to_png(studio_surface_2x,
+                                     (dir / L"studio_transmitting_2x.png").wstring())) {
+      return 1;
+    }
+
+    renderer.render_studio(studio_surface_2x, vm_listening, 2.0f);
+    if (!UiRenderer::save_dib_to_png(studio_surface_2x,
+                                     (dir / L"studio_listening_2x.png").wstring())) {
+      return 1;
+    }
+
+    renderer.render_studio(studio_surface_2x, vm_muted, 2.0f);
+    if (!UiRenderer::save_dib_to_png(studio_surface_2x, (dir / L"studio_muted_2x.png").wstring())) {
+      return 1;
+    }
+
+    renderer.render_studio(studio_surface_2x, vm_tooltip_swallow, 2.0f);
+    if (!UiRenderer::save_dib_to_png(studio_surface_2x,
+                                     (dir / L"studio_tooltips_2x.png").wstring())) {
+      return 1;
+    }
   }
 
-  renderer.render_hud_pill(hud_surface, /*muted=*/false, /*transmitting=*/true, 1.0f);
-  if (!UiRenderer::save_dib_to_png(hud_surface, (dir / L"hud_transmitting.png").wstring())) {
-    return 1;
+  // 2.0x HUD showcase card (760x140 opaque dark hardware card with both 328x72 pills centered).
+  {
+    constexpr int kCardW = 760;
+    constexpr int kCardH = 140;
+    constexpr int kPillW = 328;
+    constexpr int kPillH = 72;
+    constexpr int kPillGap = 36;
+    constexpr int kPadX = (kCardW - (kPillW * 2 + kPillGap)) / 2;  // 34 px
+    constexpr int kPadY = (kCardH - kPillH) / 2;                   // 34 px
+    constexpr uint32_t kCardFill = 0xFF121211u;                    // #121211 opaque BGRA
+    constexpr uint32_t kCardBorder = 0xFF2E2E2Eu;                  // #2E2E2E opaque BGRA
+
+    DibSurface hud_card;
+    DibSurface hud_pill_2x;
+    if (!hud_card.create(kCardW, kCardH) || !hud_pill_2x.create(kPillW, kPillH)) {
+      return 1;
+    }
+
+    for (int y = 0; y < kCardH; ++y) {
+      uint32_t* row = hud_card.pixels + static_cast<size_t>(y) * static_cast<size_t>(kCardW);
+      const bool y_edge = (y == 0 || y == kCardH - 1);
+      for (int x = 0; x < kCardW; ++x) {
+        row[x] = (y_edge || x == 0 || x == kCardW - 1) ? kCardBorder : kCardFill;
+      }
+    }
+
+    renderer.render_hud_pill(hud_pill_2x, /*muted=*/true, /*transmitting=*/false, 2.0f);
+    composite_premul_onto_opaque(hud_card, hud_pill_2x, kPadX, kPadY);
+
+    renderer.render_hud_pill(hud_pill_2x, /*muted=*/false, /*transmitting=*/true, 2.0f);
+    composite_premul_onto_opaque(hud_card, hud_pill_2x, kPadX + kPillW + kPillGap, kPadY);
+
+    if (!UiRenderer::save_dib_to_png(hud_card, (dir / L"hud_showcase_2x.png").wstring())) {
+      return 1;
+    }
   }
 
-  hud_surface.destroy();
   return 0;
 }
 
@@ -525,6 +646,7 @@ struct AppRuntime {
   HANDLE instance_mutex = nullptr;
   HANDLE show_event = nullptr;
   HANDLE toggle_mute_event = nullptr;
+  HANDLE quit_event = nullptr;
   HANDLE ipc_stop_event = nullptr;
   std::thread ipc_thread;
 
@@ -782,6 +904,12 @@ struct AppRuntime {
           return 0;
         }
 
+        if (lower == L"open-mic.exe") {
+          app_window.set_status_toast(
+              L"Stayed on OpenMic Studio \u2014 focus your game window during the 3s countdown");
+          return 0;
+        }
+
         if (KeyController::exe_matches_target_list(lower, config.target_games)) {
           app_window.set_status_toast(lower + L" is already in Target Games");
           return 0;
@@ -861,9 +989,9 @@ struct AppRuntime {
 
   void start_ipc_thread() {
     ipc_thread = std::thread([this]() {
-      HANDLE handles[3] = {ipc_stop_event, show_event, toggle_mute_event};
+      HANDLE handles[4] = {ipc_stop_event, show_event, toggle_mute_event, quit_event};
       for (;;) {
-        const DWORD wait_res = WaitForMultipleObjects(3, handles, FALSE, INFINITE);
+        const DWORD wait_res = WaitForMultipleObjects(4, handles, FALSE, INFINITE);
         if (wait_res == WAIT_OBJECT_0) {
           break;
         }
@@ -871,6 +999,9 @@ struct AppRuntime {
           post_dispatch(kMsgShowStudio);
         } else if (wait_res == WAIT_OBJECT_0 + 2) {
           post_dispatch(kMsgToggleMute);
+        } else if (wait_res == WAIT_OBJECT_0 + 3) {
+          post_dispatch(kMsgQuitApp);
+          break;
         } else {
           break;
         }
@@ -902,6 +1033,10 @@ struct AppRuntime {
     if (ipc_stop_event != nullptr) {
       CloseHandle(ipc_stop_event);
       ipc_stop_event = nullptr;
+    }
+    if (quit_event != nullptr) {
+      CloseHandle(quit_event);
+      quit_event = nullptr;
     }
     if (toggle_mute_event != nullptr) {
       CloseHandle(toggle_mute_event);
@@ -937,6 +1072,7 @@ int run_gui(HINSTANCE hinst, bool cli_minimized) {
 
   runtime->show_event = CreateEventW(nullptr, FALSE, FALSE, kShowWindowEventName);
   runtime->toggle_mute_event = CreateEventW(nullptr, FALSE, FALSE, kToggleMuteEventName);
+  runtime->quit_event = CreateEventW(nullptr, FALSE, FALSE, kQuitAppEventName);
   runtime->ipc_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
   if (!runtime->create_dispatch_window()) {
@@ -949,6 +1085,9 @@ int run_gui(HINSTANCE hinst, bool cli_minimized) {
   runtime->config = load_config_file(runtime->config_path);
   clamp_config(runtime->config);
   runtime->config.launch_at_startup = is_windows_startup_enabled();
+  if (runtime->config.launch_at_startup && !runtime->exe_path.empty()) {
+    set_windows_startup_enabled(true, runtime->exe_path);
+  }
 
   // Initialize subsystems before starting capture/hooks.
   runtime->vad.set_params(vad_params_from_config(runtime->config));
@@ -1082,6 +1221,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
   bool minimized = false;
   bool toggle_mute = false;
+  bool quit_app = false;
+  bool show_version = false;
+  bool show_help = false;
   bool self_test = false;
   bool render_preview = false;
   std::wstring preview_dir;
@@ -1093,6 +1235,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         minimized = true;
       } else if (arg == L"--toggle-mute") {
         toggle_mute = true;
+      } else if (arg == L"--quit" || arg == L"--exit") {
+        quit_app = true;
+      } else if (arg == L"--version" || arg == L"-v") {
+        show_version = true;
+      } else if (arg == L"--help" || arg == L"-h" || arg == L"/?") {
+        show_help = true;
       } else if (arg == L"--self-test") {
         self_test = true;
       } else if (arg == L"--render-preview") {
@@ -1103,6 +1251,38 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
       }
     }
     LocalFree(argv);
+  }
+
+  if (show_help) {
+    const std::string help =
+        std::string("OpenMic ") + openmic::kOpenMicVersion +
+        " - Voice-Activated Push-to-Talk for Competitive Games\n\n"
+        "Usage: open-mic.exe [options]\n\n"
+        "Options:\n"
+        "  --minimized, --tray       Start hidden in the system tray\n"
+        "  --toggle-mute             Toggle mute on the running OpenMic instance\n"
+        "  --quit, --exit            Gracefully close any running OpenMic instance\n"
+        "  --self-test               Run headless VAD/audio/UI benchmark and exit\n"
+        "  --render-preview <dir>    Render Studio & HUD preview PNGs to <dir>\n"
+        "  --version, -v             Print version and exit\n"
+        "  --help, -h, /?            Show this help message and exit\n";
+    openmic::write_stdout(help);
+    return 0;
+  }
+
+  if (show_version) {
+    const std::string ver = std::string("OpenMic ") + openmic::kOpenMicVersion + "\n";
+    openmic::write_stdout(ver);
+    return 0;
+  }
+
+  if (quit_app) {
+    HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, openmic::kQuitAppEventName);
+    if (ev != nullptr) {
+      SetEvent(ev);
+      CloseHandle(ev);
+    }
+    return 0;
   }
 
   if (toggle_mute) {

@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: NessDan.OpenMic
+PackageVersion: 1.0.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: open-mic.exe
+  PortableCommandAlias: open-mic
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/NessDan/open-mic/releases/download/v1.0.0/OpenMic-1.0.0-win-x64.zip
+  InstallerSha256: 90DF5FFBD6E3916282B13B92C56BAD78BF1B51C8B7697852C1A294838F559335
+ManifestType: installer
+ManifestVersion: 1.9.0

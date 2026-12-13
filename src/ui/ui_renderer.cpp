@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "openmic/key_controller.h"
+
 namespace openmic {
 namespace {
 
@@ -94,21 +96,27 @@ inline Color lerp_color(Color a, Color b, float t) {
   };
 }
 
-inline void blend_pixel_opaque(uint32_t& dst, Color src, float coverage) {
-  const float a = clamp01(coverage * (static_cast<float>(src.a) / 255.0f));
-  if (a <= 0.0f) return;
-  if (a >= 0.999f) {
+inline void blend_pixel_opaque_a256(uint32_t& dst, Color src, uint32_t a256) {
+  if (a256 == 0u) return;
+  if (a256 >= 256u) {
     dst = pack_bgra(src.r, src.g, src.b, 0xFF);
     return;
   }
-  const float inv = 1.0f - a;
-  const float dr = static_cast<float>((dst >> 16) & 0xFFu);
-  const float dg = static_cast<float>((dst >> 8) & 0xFFu);
-  const float db = static_cast<float>(dst & 0xFFu);
-  const uint8_t out_r = static_cast<uint8_t>(std::clamp(src.r * a + dr * inv + 0.5f, 0.0f, 255.0f));
-  const uint8_t out_g = static_cast<uint8_t>(std::clamp(src.g * a + dg * inv + 0.5f, 0.0f, 255.0f));
-  const uint8_t out_b = static_cast<uint8_t>(std::clamp(src.b * a + db * inv + 0.5f, 0.0f, 255.0f));
-  dst = pack_bgra(out_r, out_g, out_b, 0xFF);
+  const uint32_t inv = 256u - a256;
+  const uint32_t px = dst;
+  const uint32_t dr = (px >> 16) & 0xFFu;
+  const uint32_t dg = (px >> 8) & 0xFFu;
+  const uint32_t db = px & 0xFFu;
+  const uint32_t out_r = (static_cast<uint32_t>(src.r) * a256 + dr * inv + 128u) >> 8;
+  const uint32_t out_g = (static_cast<uint32_t>(src.g) * a256 + dg * inv + 128u) >> 8;
+  const uint32_t out_b = (static_cast<uint32_t>(src.b) * a256 + db * inv + 128u) >> 8;
+  dst = 0xFF000000u | (out_r << 16) | (out_g << 8) | out_b;
+}
+
+inline void blend_pixel_opaque(uint32_t& dst, Color src, float coverage) {
+  const uint32_t a256 = static_cast<uint32_t>(
+      clamp01(coverage * (static_cast<float>(src.a) / 255.0f)) * 256.0f + 0.5f);
+  blend_pixel_opaque_a256(dst, src, a256);
 }
 
 inline void blend_pixel_premul(uint32_t& dst, Color src, float src_alpha) {
@@ -537,10 +545,63 @@ HFONT create_font(const wchar_t* face, float px_height, int weight, DWORD qualit
   return CreateFontIndirectW(&lf);
 }
 
-void draw_text_gdi(HDC dc, HFONT font, Color color, RectF rect, const std::wstring& text,
-                   UINT flags) {
-  if (text.empty()) return;
-  HGDIOBJ prev = SelectObject(dc, font);
+struct FontSlot {
+  HFONT handle = nullptr;
+  int cap_dy = 0;
+};
+
+void fix_alpha_rect(DibSurface& s, const RECT& r) {
+  const int x0 = std::max(0, static_cast<int>(r.left) - 1);
+  const int y0 = std::max(0, static_cast<int>(r.top) - 1);
+  const int x1 = std::min(s.width, static_cast<int>(r.right) + 1);
+  const int y1 = std::min(s.height, static_cast<int>(r.bottom) + 1);
+  if (x0 >= x1 || y0 >= y1) return;
+  const size_t stride = static_cast<size_t>(s.width);
+  for (int py = y0; py < y1; ++py) {
+    uint32_t* row = s.pixels + static_cast<size_t>(py) * stride;
+    for (int px = x0; px < x1; ++px) {
+      row[px] |= 0xFF000000u;
+    }
+  }
+}
+
+int measure_font_cap_dy(DibSurface& probe, HFONT font, float px_height) {
+  if (font == nullptr) return 0;
+  int probe_sz = std::max(48, static_cast<int>(std::ceil(px_height * 2.0f)));
+  if ((probe_sz & 1) != 0) ++probe_sz;
+  if (!probe.create(probe_sz, probe_sz)) return 0;
+  std::memset(probe.pixels, 0,
+              static_cast<size_t>(probe_sz) * static_cast<size_t>(probe_sz) * sizeof(uint32_t));
+
+  HGDIOBJ prev = SelectObject(probe.dc, font);
+  SetBkMode(probe.dc, TRANSPARENT);
+  SetTextColor(probe.dc, RGB(0xFF, 0xFF, 0xFF));
+  RECT r{0, 0, probe_sz, probe_sz};
+  DrawTextW(probe.dc, L"H8", 2, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+  SelectObject(probe.dc, prev);
+
+  int ink_min_y = probe_sz;
+  int ink_max_y = -1;
+  for (int py = 0; py < probe_sz; ++py) {
+    const uint32_t* row = probe.pixels + static_cast<size_t>(py) * static_cast<size_t>(probe_sz);
+    for (int px = 0; px < probe_sz; ++px) {
+      if ((row[px] & 0x00FFFFFFu) != 0u) {
+        ink_min_y = std::min(ink_min_y, py);
+        ink_max_y = std::max(ink_max_y, py);
+        break;
+      }
+    }
+  }
+  if (ink_max_y < ink_min_y) return 0;
+  const float box_center = 0.5f * static_cast<float>(probe_sz - 1);
+  const float ink_center = 0.5f * static_cast<float>(ink_min_y + ink_max_y);
+  return std::clamp(static_cast<int>(std::lround(box_center - ink_center)), -6, 6);
+}
+
+void draw_text_gdi(HDC dc, const FontSlot& font, Color color, RectF rect, const std::wstring& text,
+                   UINT flags, DibSurface* alpha_fix_surface = nullptr) {
+  if (text.empty() || font.handle == nullptr) return;
+  HGDIOBJ prev = SelectObject(dc, font.handle);
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, to_colorref(color));
   RECT r{
@@ -549,9 +610,16 @@ void draw_text_gdi(HDC dc, HFONT font, Color color, RectF rect, const std::wstri
       static_cast<LONG>(std::lround(rect.x + rect.w)),
       static_cast<LONG>(std::lround(rect.y + rect.h)),
   };
+  if ((flags & DT_VCENTER) != 0u) {
+    r.top += font.cap_dy;
+    r.bottom += font.cap_dy;
+  }
   DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &r,
             flags | DT_SINGLELINE | DT_NOPREFIX);
   SelectObject(dc, prev);
+  if (alpha_fix_surface != nullptr && alpha_fix_surface->valid()) {
+    fix_alpha_rect(*alpha_fix_surface, r);
+  }
 }
 
 }  // namespace
@@ -624,15 +692,15 @@ void DibSurface::destroy() {
 struct UiRenderer::Impl {
   float cached_dpi = 0.0f;
 
-  HFONT f_wordmark = nullptr;
-  HFONT f_section = nullptr;
-  HFONT f_label_bold = nullptr;
-  HFONT f_label = nullptr;
-  HFONT f_micro = nullptr;
-  HFONT f_mono_bold = nullptr;
-  HFONT f_mono = nullptr;
-  HFONT f_mono_small = nullptr;
-  HFONT f_mono_tiny = nullptr;
+  FontSlot f_wordmark{};
+  FontSlot f_section{};
+  FontSlot f_label_bold{};
+  FontSlot f_label{};
+  FontSlot f_micro{};
+  FontSlot f_mono_bold{};
+  FontSlot f_mono{};
+  FontSlot f_mono_small{};
+  FontSlot f_mono_tiny{};
   HFONT f_hud_aa = nullptr;
 
   struct StaticChromeKey {
@@ -664,6 +732,10 @@ struct UiRenderer::Impl {
   DibSurface hud_scratch;
   DibSurface tooltip_text_scratch;
   DibSurface tooltip_card_scratch;
+  TooltipTarget cached_tip_target = TooltipTarget::None;
+  int cached_tip_dpi_milli = 0;
+  int cached_tip_card_w = 0;
+  int cached_tip_card_h = 0;
 
   DibSurface static_chrome;
   StaticChromeKey cached_chrome_key{};
@@ -679,28 +751,36 @@ struct UiRenderer::Impl {
   ~Impl() { release_fonts(); }
 
   void release_fonts() {
-    auto kill = [](HFONT& f) {
-      if (f != nullptr) {
-        DeleteObject(f);
-        f = nullptr;
+    auto kill_slot = [](FontSlot& f) {
+      if (f.handle != nullptr) {
+        DeleteObject(f.handle);
+        f.handle = nullptr;
       }
+      f.cap_dy = 0;
     };
-    kill(f_wordmark);
-    kill(f_section);
-    kill(f_label_bold);
-    kill(f_label);
-    kill(f_micro);
-    kill(f_mono_bold);
-    kill(f_mono);
-    kill(f_mono_small);
-    kill(f_mono_tiny);
-    kill(f_hud_aa);
+    kill_slot(f_wordmark);
+    kill_slot(f_section);
+    kill_slot(f_label_bold);
+    kill_slot(f_label);
+    kill_slot(f_micro);
+    kill_slot(f_mono_bold);
+    kill_slot(f_mono);
+    kill_slot(f_mono_small);
+    kill_slot(f_mono_tiny);
+    if (f_hud_aa != nullptr) {
+      DeleteObject(f_hud_aa);
+      f_hud_aa = nullptr;
+    }
     cached_dpi = 0.0f;
+    cached_tip_target = TooltipTarget::None;
+    cached_tip_dpi_milli = 0;
+    cached_tip_card_w = 0;
+    cached_tip_card_h = 0;
   }
 
   void ensure_fonts(float dpi) {
     const float clamped = std::clamp(dpi, 0.75f, 4.0f);
-    if (std::fabs(clamped - cached_dpi) < 0.01f && f_wordmark != nullptr) {
+    if (std::fabs(clamped - cached_dpi) < 0.01f && f_wordmark.handle != nullptr) {
       return;
     }
     release_fonts();
@@ -709,16 +789,24 @@ struct UiRenderer::Impl {
     const wchar_t* ui_face = L"Bahnschrift";
     const wchar_t* mono_face = L"Consolas";
 
-    f_wordmark = create_font(ui_face, 23.0f * clamped, FW_BOLD, CLEARTYPE_QUALITY);
-    f_section = create_font(ui_face, 11.5f * clamped, FW_BOLD, CLEARTYPE_QUALITY);
-    f_label_bold = create_font(ui_face, 13.0f * clamped, FW_SEMIBOLD, CLEARTYPE_QUALITY);
-    f_label = create_font(ui_face, 12.5f * clamped, FW_NORMAL, CLEARTYPE_QUALITY);
-    f_micro = create_font(ui_face, 10.5f * clamped, FW_SEMIBOLD, CLEARTYPE_QUALITY);
+    DibSurface cap_probe;
+    auto make_slot = [&](const wchar_t* face, float px_h, int weight, DWORD quality) -> FontSlot {
+      FontSlot slot{};
+      slot.handle = create_font(face, px_h, weight, quality);
+      slot.cap_dy = measure_font_cap_dy(cap_probe, slot.handle, px_h);
+      return slot;
+    };
 
-    f_mono_bold = create_font(mono_face, 12.5f * clamped, FW_BOLD, CLEARTYPE_QUALITY);
-    f_mono = create_font(mono_face, 12.0f * clamped, FW_NORMAL, CLEARTYPE_QUALITY);
-    f_mono_small = create_font(mono_face, 10.5f * clamped, FW_NORMAL, CLEARTYPE_QUALITY);
-    f_mono_tiny = create_font(mono_face, 9.5f * clamped, FW_NORMAL, CLEARTYPE_QUALITY);
+    f_section = make_slot(ui_face, 11.5f * clamped, FW_BOLD, CLEARTYPE_QUALITY);
+    f_label_bold = make_slot(ui_face, 13.0f * clamped, FW_SEMIBOLD, CLEARTYPE_QUALITY);
+    f_label = make_slot(ui_face, 12.5f * clamped, FW_NORMAL, CLEARTYPE_QUALITY);
+    f_micro = make_slot(ui_face, 10.5f * clamped, FW_SEMIBOLD, CLEARTYPE_QUALITY);
+
+    f_mono_bold = make_slot(mono_face, 12.5f * clamped, FW_BOLD, CLEARTYPE_QUALITY);
+    f_mono = make_slot(mono_face, 12.0f * clamped, FW_NORMAL, CLEARTYPE_QUALITY);
+    f_mono_small = make_slot(mono_face, 10.5f * clamped, FW_NORMAL, CLEARTYPE_QUALITY);
+    f_mono_tiny = make_slot(mono_face, 9.5f * clamped, FW_NORMAL, CLEARTYPE_QUALITY);
+    f_wordmark = make_slot(ui_face, 23.0f * clamped, FW_BOLD, CLEARTYPE_QUALITY);
 
     // Grayscale anti-aliased (non-ClearType) font for clean alpha coverage extraction on HUD pill.
     f_hud_aa = create_font(ui_face, 13.5f * clamped, FW_BOLD, ANTIALIASED_QUALITY);
@@ -734,6 +822,10 @@ void UiRenderer::release_caches() {
   impl_->hud_scratch.destroy();
   impl_->tooltip_text_scratch.destroy();
   impl_->tooltip_card_scratch.destroy();
+  impl_->cached_tip_target = TooltipTarget::None;
+  impl_->cached_tip_dpi_milli = 0;
+  impl_->cached_tip_card_w = 0;
+  impl_->cached_tip_card_h = 0;
   impl_->static_chrome.destroy();
   impl_->has_cached_chrome = false;
   impl_->cached_hit_regions.clear();
@@ -816,24 +908,24 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"optimal Open and Close thresholds."};
     case TooltipTarget::OpenThresholdSlider:
       return {L"OPEN THRESHOLD",
-              L"Volume level (dBFS) your voice must reach to trigger Push-to-Talk. Raise it if "
-              L"room noise opens your mic."};
+              L"Volume level (dBFS) your voice must reach to trigger Push-to-Talk. Scroll wheel "
+              L"fine-tunes (\u00B10.5 dB); right-click resets to -36.0 dB."};
     case TooltipTarget::CloseThresholdSlider:
       return {L"CLOSE THRESHOLD (HYSTERESIS)",
-              L"Lower level where your mic stays open once speaking, preventing quiet word endings "
-              L"from cutting out mid-sentence."};
+              L"Lower level where your mic stays open once speaking so word endings don't cut out. "
+              L"Scroll wheel fine-tunes (\u00B10.5 dB); right-click resets to -42.0 dB."};
     case TooltipTarget::VadModeToggle:
       return {L"VOICE DETECTION ENGINE",
               L"Smart Voice VAD rejects sharp mechanical keyboard clicks and mouse slams. Raw dB "
               L"Gate triggers purely on volume."};
     case TooltipTarget::HoldMsSlider:
       return {L"RELEASE HOLD TAIL",
-              L"How long Push-to-Talk stays held after your voice drops below Close threshold, "
-              L"bridging natural pauses between words."};
+              L"How long Push-to-Talk stays held after your voice drops below Close threshold. "
+              L"Scroll wheel fine-tunes (\u00B110 ms); right-click resets to 280 ms."};
     case TooltipTarget::ClickFilterSlider:
       return {L"TRANSIENT CLICK FILTER",
               L"Minimum sustained voice duration before opening the mic in Smart Voice mode. "
-              L"Filters out brief 5-15 ms keycap clacks."};
+              L"Scroll wheel fine-tunes (\u00B11 ms); right-click resets to 15 ms."};
     case TooltipTarget::DeviceCycleBtn:
       return {L"INPUT MICROPHONE",
               L"Click to cycle through active Windows recording devices and System Default. "
@@ -876,12 +968,12 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"games, so typing in other apps never triggers mute."};
     case TooltipTarget::AddFocusedGameBtn:
       return {L"+ ADD FOCUSED GAME (3s)",
-              L"Click, then alt-tab into your game within 3 seconds. OpenMic detects that game's "
-              L".exe and adds it to Target Games."};
+              L"Click, then alt-tab into your game within 3 seconds to add its .exe to Target "
+              L"Games. Right-click removes the last added game or resets defaults."};
     case TooltipTarget::CueVolumeSlider:
       return {L"AUDIO CUE VOLUME",
-              L"Adjusts loudness of the Mute and Unmute confirmation chimes (0% disables sound "
-              L"cues completely)."};
+              L"Adjusts loudness of the Mute and Unmute confirmation chimes (0% mutes cues). "
+              L"Scroll wheel fine-tunes (\u00B15%); right-click resets to 75%."};
     case TooltipTarget::TestSoundBtn:
       return {L"PREVIEW AUDIO CUE",
               L"Plays the synthesized chime at your current Cue Volume so you can check loudness "
@@ -940,8 +1032,9 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"and Close gate thresholds."};
     case TooltipTarget::ActiveTargetsBox:
       return {L"CONFIGURED TARGET GAMES",
-              L"Executables allowed to receive Push-to-Talk in Target Games mode (Deadlock "
-              L"project8.exe, CS2, Overwatch, Valorant, Apex)."};
+              L"Executables allowed to receive Push-to-Talk in Target Games mode (Deadlock, CS2, "
+              L"Overwatch, Valorant, Apex). Right-click removes the last added game or resets "
+              L"defaults."};
     case TooltipTarget::None:
       break;
   }
@@ -1479,18 +1572,32 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
 
     const RectF target_box = srect(366.0f, 571.0f, 286.0f, 43.0f);
     emit_tooltip(TooltipTarget::ActiveTargetsBox, target_box);
-    draw_rounded_rect(chrome, target_box, sx(4.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
+    const bool target_matched =
+        (vm.config.focus_scope == FocusScope::TargetGamesOnly) && !vm.focused_exe_name.empty() &&
+        KeyController::exe_matches_target_list(vm.focused_exe_name, vm.config.target_games);
+    draw_rounded_rect(chrome, target_box, sx(4.0f), kRecessedBg,
+                      target_matched ? rgb(0x23, 0x5A, 0x3A) : kBorderSubtle, sx(1.0f));
     {
-      wchar_t hdr[48]{};
-      if (vm.config.focus_scope == FocusScope::Global) {
-        std::swprintf(hdr, 48, L"ALL WINDOWS ACTIVE (%zu SAVED)", vm.config.target_games.size());
+      if (target_matched) {
+        draw_led_dot(chrome, target_box.x + sx(14.0f), target_box.y + sx(12.0f), sx(3.0f),
+                     kAccentLive, true);
+        const std::wstring matched_hdr = L"ACTIVE TARGET: " + vm.focused_exe_name + L" (MATCHED)";
+        draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kAccentLive,
+                      {target_box.x + sx(22.0f), target_box.y + sx(5.0f), target_box.w - sx(32.0f),
+                       sx(14.0f)},
+                      matched_hdr, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
       } else {
-        std::swprintf(hdr, 48, L"ACTIVE TARGETS (%zu)", vm.config.target_games.size());
+        wchar_t hdr[48]{};
+        if (vm.config.focus_scope == FocusScope::Global) {
+          std::swprintf(hdr, 48, L"ALL WINDOWS ACTIVE (%zu SAVED)", vm.config.target_games.size());
+        } else {
+          std::swprintf(hdr, 48, L"ACTIVE TARGETS (%zu)", vm.config.target_games.size());
+        }
+        draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kInkSecondary,
+                      {target_box.x + sx(10.0f), target_box.y + sx(5.0f), target_box.w - sx(20.0f),
+                       sx(14.0f)},
+                      hdr, DT_LEFT | DT_VCENTER);
       }
-      draw_text_gdi(
-          chrome.dc, impl_->f_mono_tiny, kInkSecondary,
-          {target_box.x + sx(10.0f), target_box.y + sx(5.0f), target_box.w - sx(20.0f), sx(14.0f)},
-          hdr, DT_LEFT | DT_VCENTER);
 
       std::wstring joined;
       for (size_t i = 0; i < vm.config.target_games.size(); ++i) {
@@ -1584,8 +1691,9 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     } else {
       const std::wstring footer_hint =
           vm.config.close_to_tray
-              ? L"OPENMIC STUDIO  \u00B7  MINIMIZE [_] OR CLOSE [X] HIDES TO SYSTEM TRAY"
-              : L"OPENMIC STUDIO  \u00B7  MINIMIZE [_] HIDES TO TRAY  \u00B7  CLOSE [X] QUITS APP";
+              ? L"OPENMIC STUDIO v1.0.0  \u00B7  MINIMIZE [_] OR CLOSE [X] HIDES TO SYSTEM TRAY"
+              : L"OPENMIC STUDIO v1.0.0  \u00B7  MINIMIZE [_] HIDES TO TRAY  \u00B7  CLOSE [X] "
+                L"QUITS APP";
       draw_text_gdi(chrome.dc, impl_->f_mono_tiny, rgb(0x6E, 0x6E, 0x68),
                     srect(18.0f, 738.0f, 646.0f, 20.0f), footer_hint,
                     DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
@@ -1638,7 +1746,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     const RectF click_pill = srect(274.0f, 89.0f, 108.0f, 18.0f);
     draw_rounded_rect(surface, click_pill, sx(3.0f), rgb(0x2E, 0x22, 0x0B), kAccentAmber, sx(1.0f));
     draw_text_gdi(surface.dc, impl_->f_mono_tiny, kAccentAmber, click_pill, L"CLICK FILTERED",
-                  DT_CENTER | DT_VCENTER);
+                  DT_CENTER | DT_VCENTER, &surface);
   }
 
   {
@@ -1652,7 +1760,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     wchar_t vbuf[24]{};
     std::swprintf(vbuf, 24, L"VOICE %d%%", voice_pct);
     draw_text_gdi(surface.dc, impl_->f_mono_tiny, voice_hot ? kAccentLive : kInkSecondary,
-                  voice_pill, vbuf, DT_CENTER | DT_VCENTER);
+                  voice_pill, vbuf, DT_CENTER | DT_VCENTER, &surface);
   }
 
   {
@@ -1661,7 +1769,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     wchar_t nbuf[32]{};
     std::swprintf(nbuf, 32, L"NOISE %.0f dB", std::clamp(vm.noise_floor_db, -96.0f, 0.0f));
     draw_text_gdi(surface.dc, impl_->f_mono_tiny, kInkSecondary, noise_pill, nbuf,
-                  DT_CENTER | DT_VCENTER);
+                  DT_CENTER | DT_VCENTER, &surface);
   }
 
   {
@@ -1671,7 +1779,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                                : (vm.voice_confidence >= 0.55f ? kAccentLive : kInkPrimary);
     const RectF db_rect = srect(578.0f, 88.0f, 74.0f, 20.0f);
     draw_text_gdi(surface.dc, impl_->f_mono_bold, db_color, db_rect, format_db(vm.current_db, 1),
-                  DT_RIGHT | DT_VCENTER);
+                  DT_RIGHT | DT_VCENTER, &surface);
   }
 
   // Noise floor dashed baseline.
@@ -1710,9 +1818,17 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
 
   const int plot_x0 = std::max(0, static_cast<int>(std::ceil(plot.x)));
   const int plot_x1 = std::min(surface.width, static_cast<int>(std::floor(plot.x + plot.w)));
+  const int plot_y0 = std::max(0, static_cast<int>(std::ceil(plot.y)));
   const int plot_y1 = std::min(surface.height, static_cast<int>(std::floor(plot.y + plot.h)));
   const float inv_plot_w = (plot.w > 1e-4f) ? (1.0f / plot.w) : 0.0f;
   const float inv_plot_h = 1.0f / std::max(1.0f, plot.h);
+  const size_t stride = static_cast<size_t>(surface.width);
+  const uint32_t fill_r = fill_col.r;
+  const uint32_t fill_g = fill_col.g;
+  const uint32_t fill_b = fill_col.b;
+  const float max_a256 = (static_cast<float>(fill_col.a) / 255.0f) * 0.85f * 256.0f;
+  const int32_t step_a_fp =
+      std::max<int32_t>(1, static_cast<int32_t>(max_a256 * inv_plot_h * 65536.0f + 0.5f));
   for (int px = plot_x0; px < plot_x1; ++px) {
     const float fx = static_cast<float>(px) + 0.5f;
     const float t_idx = clamp01((fx - plot.x) * inv_plot_w) * static_cast<float>(kN - 1);
@@ -1720,12 +1836,21 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     const size_t i1 = std::min(i0 + 1, kN - 1);
     const float frac = t_idx - static_cast<float>(i0);
     const float wy = sample_y[i0] + (sample_y[i1] - sample_y[i0]) * frac;
-    const int wy_i = std::max(static_cast<int>(std::ceil(plot.y)), static_cast<int>(std::ceil(wy)));
-    for (int py = wy_i; py < plot_y1; ++py) {
-      const float depth = 1.0f - clamp01((static_cast<float>(py) - wy) * inv_plot_h);
-      blend_pixel_opaque(
-          surface.pixels[static_cast<size_t>(py) * static_cast<size_t>(surface.width) + px],
-          fill_col, depth * 0.85f);
+    const int wy_i = std::max(plot_y0, static_cast<int>(std::ceil(wy)));
+    if (wy_i >= plot_y1) continue;
+    const float start_depth = 1.0f - clamp01((static_cast<float>(wy_i) - wy) * inv_plot_h);
+    int32_t a_fp = static_cast<int32_t>(start_depth * max_a256 * 65536.0f + 32768.0f);
+    uint32_t* dst_px =
+        surface.pixels + static_cast<size_t>(wy_i) * stride + static_cast<size_t>(px);
+    for (int py = wy_i; py < plot_y1; ++py, dst_px += stride, a_fp -= step_a_fp) {
+      if (a_fp < 65536) break;
+      const uint32_t a256 = static_cast<uint32_t>(a_fp >> 16);
+      const uint32_t inv = 256u - a256;
+      const uint32_t dst = *dst_px;
+      const uint32_t out_r = (fill_r * a256 + ((dst >> 16) & 0xFFu) * inv + 128u) >> 8;
+      const uint32_t out_g = (fill_g * a256 + ((dst >> 8) & 0xFFu) * inv + 128u) >> 8;
+      const uint32_t out_b = (fill_b * a256 + (dst & 0xFFu) * inv + 128u) >> 8;
+      *dst_px = 0xFF000000u | (out_r << 16) | (out_g << 8) | out_b;
     }
   }
 
@@ -1769,16 +1894,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     wchar_t pkbuf[24]{};
     std::swprintf(pkbuf, 24, L"PK %.0f dB", std::clamp(vm.peak_db, -96.0f, 0.0f));
     draw_text_gdi(surface.dc, impl_->f_mono_tiny, kInkDim, srect(422.0f, 210.0f, 68.0f, 12.0f),
-                  pkbuf, DT_RIGHT | DT_VCENTER);
-  }
-
-  // Restore 0xFF alpha only across the dynamic band (GDI DrawTextW zeroes alpha byte).
-  if (dyn_y1 > dyn_y0) {
-    const size_t start_px = static_cast<size_t>(dyn_y0) * static_cast<size_t>(surface.width);
-    const size_t end_px = static_cast<size_t>(dyn_y1) * static_cast<size_t>(surface.width);
-    for (size_t i = start_px; i < end_px; ++i) {
-      surface.pixels[i] |= 0xFF000000u;
-    }
+                  pkbuf, DT_RIGHT | DT_VCENTER, &surface);
   }
 
   // --------------------------------------------------------------------------
@@ -1798,121 +1914,152 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
 
     if (found_anchor && copy.title != nullptr && copy.title[0] != L'\0' && copy.body != nullptr &&
         copy.body[0] != L'\0') {
-      const int max_text_w = std::max(100, static_cast<int>(std::lround(sx(288.0f))));
-      const int title_gap = std::max(3, static_cast<int>(std::lround(sx(4.0f))));
-      const int pad_x = std::max(8, static_cast<int>(std::lround(sx(13.0f))));
-      const int pad_y = std::max(6, static_cast<int>(std::lround(sx(10.0f))));
-
-      // Measure title and wrapped body via GDI.
-      RECT title_rc{0, 0, max_text_w, 0};
-      {
-        HGDIOBJ prev = SelectObject(surface.dc, impl_->f_micro);
-        DrawTextW(surface.dc, copy.title, -1, &title_rc,
-                  DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-        SelectObject(surface.dc, prev);
-      }
-      RECT body_rc{0, 0, max_text_w, 0};
-      {
-        HGDIOBJ prev = SelectObject(surface.dc, impl_->f_label);
-        DrawTextW(surface.dc, copy.body, -1, &body_rc,
-                  DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-        SelectObject(surface.dc, prev);
-      }
-
-      const int layout_w = std::max<int>(title_rc.right, body_rc.right);
-      const int title_h = std::max<int>(1, title_rc.bottom);
-      const int body_h = std::max<int>(1, body_rc.bottom);
-      const int scratch_margin = 6;
-      const int scratch_w = std::max(32, layout_w + scratch_margin * 2 + 8);
-      const int scratch_h = std::max(32, title_h + title_gap + body_h + scratch_margin * 2 + 8);
-
-      // Render white-on-black text to measure real glyph ink bounds (zero hardcoded +dy drift).
-      int ink_min_x = scratch_margin;
-      int ink_max_x = scratch_margin + std::max(1, layout_w) - 1;
-      int ink_min_y = scratch_margin;
-      int ink_max_y = scratch_margin + title_h + title_gap + body_h - 1;
-
-      if (impl_->tooltip_text_scratch.create(scratch_w, scratch_h)) {
-        std::memset(
-            impl_->tooltip_text_scratch.pixels, 0,
-            static_cast<size_t>(scratch_w) * static_cast<size_t>(scratch_h) * sizeof(uint32_t));
-        SetBkMode(impl_->tooltip_text_scratch.dc, TRANSPARENT);
-        SetTextColor(impl_->tooltip_text_scratch.dc, RGB(0xFF, 0xFF, 0xFF));
-
-        {
-          HGDIOBJ prev = SelectObject(impl_->tooltip_text_scratch.dc, impl_->f_micro);
-          RECT tr{scratch_margin, scratch_margin, scratch_w - scratch_margin,
-                  scratch_margin + title_h + 4};
-          DrawTextW(impl_->tooltip_text_scratch.dc, copy.title, -1, &tr,
-                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-          SelectObject(impl_->tooltip_text_scratch.dc, prev);
-        }
-        {
-          HGDIOBJ prev = SelectObject(impl_->tooltip_text_scratch.dc, impl_->f_label);
-          RECT br{scratch_margin, scratch_margin + title_h + title_gap, scratch_margin + max_text_w,
-                  scratch_h - 2};
-          DrawTextW(impl_->tooltip_text_scratch.dc, copy.body, -1, &br,
-                    DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-          SelectObject(impl_->tooltip_text_scratch.dc, prev);
-        }
-
-        int found_min_x = scratch_w;
-        int found_max_x = -1;
-        int found_min_y = scratch_h;
-        int found_max_y = -1;
-        for (int py = 0; py < scratch_h; ++py) {
-          const uint32_t* row =
-              impl_->tooltip_text_scratch.pixels + static_cast<size_t>(py) * scratch_w;
-          for (int px = 0; px < scratch_w; ++px) {
-            if ((row[px] & 0x00FFFFFFu) != 0u) {
-              found_min_x = std::min(found_min_x, px);
-              found_max_x = std::max(found_max_x, px);
-              found_min_y = std::min(found_min_y, py);
-              found_max_y = std::max(found_max_y, py);
-            }
-          }
-        }
-        if (found_max_x >= found_min_x && found_max_y >= found_min_y) {
-          ink_min_x = found_min_x;
-          ink_max_x = found_max_x;
-          ink_min_y = found_min_y;
-          ink_max_y = found_max_y;
-        }
-      }
-
-      const int card_w = (ink_max_x - ink_min_x + 1) + 2 * pad_x;
-      const int card_h = (ink_max_y - ink_min_y + 1) + 2 * pad_y;
+      const int tip_dpi_milli = static_cast<int>(std::lround(dpi * 1000.0f));
       const float radius = sx(5.0f);
       const float border_w = std::max(1.0f, sx(1.0f));
 
-      if (impl_->tooltip_card_scratch.create(card_w, card_h)) {
-        fill_solid_opaque(impl_->tooltip_card_scratch, kTooltipBg);
-        draw_rounded_rect(impl_->tooltip_card_scratch,
-                          {0.0f, 0.0f, static_cast<float>(card_w), static_cast<float>(card_h)},
-                          radius, kTooltipBg, kTooltipBorder, border_w);
+      int card_w = 0;
+      int card_h = 0;
+      bool card_ready = false;
 
-        const int dx = pad_x - ink_min_x;
-        const int dy = pad_y - ink_min_y;
-        SetBkMode(impl_->tooltip_card_scratch.dc, TRANSPARENT);
+      const bool tip_cache_hit = (impl_->cached_tip_target == active_tip) &&
+                                 (impl_->cached_tip_dpi_milli == tip_dpi_milli) &&
+                                 (impl_->cached_tip_card_w > 0) && (impl_->cached_tip_card_h > 0) &&
+                                 impl_->tooltip_card_scratch.valid() &&
+                                 (impl_->tooltip_card_scratch.width == impl_->cached_tip_card_w) &&
+                                 (impl_->tooltip_card_scratch.height == impl_->cached_tip_card_h);
+
+      if (tip_cache_hit) {
+        card_w = impl_->cached_tip_card_w;
+        card_h = impl_->cached_tip_card_h;
+        card_ready = true;
+      } else {
+        const int max_text_w = std::max(100, static_cast<int>(std::lround(sx(288.0f))));
+        const int title_gap = std::max(3, static_cast<int>(std::lround(sx(4.0f))));
+        const int pad_x = std::max(8, static_cast<int>(std::lround(sx(13.0f))));
+        const int pad_y = std::max(6, static_cast<int>(std::lround(sx(10.0f))));
+
+        // Measure title and wrapped body via GDI.
+        RECT title_rc{0, 0, max_text_w, 0};
         {
-          HGDIOBJ prev = SelectObject(impl_->tooltip_card_scratch.dc, impl_->f_micro);
-          SetTextColor(impl_->tooltip_card_scratch.dc, to_colorref(kInkPrimary));
-          RECT tr{scratch_margin + dx, scratch_margin + dy, card_w - 2,
-                  scratch_margin + dy + title_h + 4};
-          DrawTextW(impl_->tooltip_card_scratch.dc, copy.title, -1, &tr,
-                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-          SelectObject(impl_->tooltip_card_scratch.dc, prev);
+          HGDIOBJ prev = SelectObject(surface.dc, impl_->f_micro.handle);
+          DrawTextW(surface.dc, copy.title, -1, &title_rc,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+          SelectObject(surface.dc, prev);
         }
+        RECT body_rc{0, 0, max_text_w, 0};
         {
-          HGDIOBJ prev = SelectObject(impl_->tooltip_card_scratch.dc, impl_->f_label);
-          SetTextColor(impl_->tooltip_card_scratch.dc, to_colorref(kTooltipBodyInk));
-          RECT br{scratch_margin + dx, scratch_margin + dy + title_h + title_gap,
-                  scratch_margin + dx + max_text_w, card_h - 1};
-          DrawTextW(impl_->tooltip_card_scratch.dc, copy.body, -1, &br,
-                    DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-          SelectObject(impl_->tooltip_card_scratch.dc, prev);
+          HGDIOBJ prev = SelectObject(surface.dc, impl_->f_label.handle);
+          DrawTextW(surface.dc, copy.body, -1, &body_rc,
+                    DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+          SelectObject(surface.dc, prev);
         }
 
+        const int layout_w = std::max<int>(title_rc.right, body_rc.right);
+        const int title_h = std::max<int>(1, title_rc.bottom);
+        const int body_h = std::max<int>(1, body_rc.bottom);
+        const int scratch_margin = 6;
+        const int scratch_w = std::max(32, layout_w + scratch_margin * 2 + 8);
+        const int scratch_h = std::max(32, title_h + title_gap + body_h + scratch_margin * 2 + 8);
+
+        // Render white-on-black text to measure real glyph ink bounds (zero hardcoded +dy drift).
+        int ink_min_x = scratch_margin;
+        int ink_max_x = scratch_margin + std::max(1, layout_w) - 1;
+        int ink_min_y = scratch_margin;
+        int ink_max_y = scratch_margin + title_h + title_gap + body_h - 1;
+
+        if (impl_->tooltip_text_scratch.create(scratch_w, scratch_h)) {
+          std::memset(
+              impl_->tooltip_text_scratch.pixels, 0,
+              static_cast<size_t>(scratch_w) * static_cast<size_t>(scratch_h) * sizeof(uint32_t));
+          SetBkMode(impl_->tooltip_text_scratch.dc, TRANSPARENT);
+          SetTextColor(impl_->tooltip_text_scratch.dc, RGB(0xFF, 0xFF, 0xFF));
+
+          {
+            HGDIOBJ prev = SelectObject(impl_->tooltip_text_scratch.dc, impl_->f_micro.handle);
+            RECT tr{scratch_margin, scratch_margin, scratch_w - scratch_margin,
+                    scratch_margin + title_h + 4};
+            DrawTextW(impl_->tooltip_text_scratch.dc, copy.title, -1, &tr,
+                      DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(impl_->tooltip_text_scratch.dc, prev);
+          }
+          {
+            HGDIOBJ prev = SelectObject(impl_->tooltip_text_scratch.dc, impl_->f_label.handle);
+            RECT br{scratch_margin, scratch_margin + title_h + title_gap,
+                    scratch_margin + max_text_w, scratch_h - 2};
+            DrawTextW(impl_->tooltip_text_scratch.dc, copy.body, -1, &br,
+                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(impl_->tooltip_text_scratch.dc, prev);
+          }
+
+          int found_min_x = scratch_w;
+          int found_max_x = -1;
+          int found_min_y = scratch_h;
+          int found_max_y = -1;
+          for (int py = 0; py < scratch_h; ++py) {
+            const uint32_t* row =
+                impl_->tooltip_text_scratch.pixels + static_cast<size_t>(py) * scratch_w;
+            for (int px = 0; px < scratch_w; ++px) {
+              if ((row[px] & 0x00FFFFFFu) != 0u) {
+                found_min_x = std::min(found_min_x, px);
+                found_max_x = std::max(found_max_x, px);
+                found_min_y = std::min(found_min_y, py);
+                found_max_y = std::max(found_max_y, py);
+              }
+            }
+          }
+          if (found_max_x >= found_min_x && found_max_y >= found_min_y) {
+            ink_min_x = found_min_x;
+            ink_max_x = found_max_x;
+            ink_min_y = found_min_y;
+            ink_max_y = found_max_y;
+          }
+        }
+
+        card_w = (ink_max_x - ink_min_x + 1) + 2 * pad_x;
+        card_h = (ink_max_y - ink_min_y + 1) + 2 * pad_y;
+
+        if (impl_->tooltip_card_scratch.create(card_w, card_h)) {
+          fill_solid_opaque(impl_->tooltip_card_scratch, kTooltipBg);
+          draw_rounded_rect(impl_->tooltip_card_scratch,
+                            {0.0f, 0.0f, static_cast<float>(card_w), static_cast<float>(card_h)},
+                            radius, kTooltipBg, kTooltipBorder, border_w);
+
+          const int dx = pad_x - ink_min_x;
+          const int dy = pad_y - ink_min_y;
+          SetBkMode(impl_->tooltip_card_scratch.dc, TRANSPARENT);
+          {
+            HGDIOBJ prev = SelectObject(impl_->tooltip_card_scratch.dc, impl_->f_micro.handle);
+            SetTextColor(impl_->tooltip_card_scratch.dc, to_colorref(kInkPrimary));
+            RECT tr{scratch_margin + dx, scratch_margin + dy, card_w - 2,
+                    scratch_margin + dy + title_h + 4};
+            DrawTextW(impl_->tooltip_card_scratch.dc, copy.title, -1, &tr,
+                      DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(impl_->tooltip_card_scratch.dc, prev);
+          }
+          {
+            HGDIOBJ prev = SelectObject(impl_->tooltip_card_scratch.dc, impl_->f_label.handle);
+            SetTextColor(impl_->tooltip_card_scratch.dc, to_colorref(kTooltipBodyInk));
+            RECT br{scratch_margin + dx, scratch_margin + dy + title_h + title_gap,
+                    scratch_margin + dx + max_text_w, card_h - 1};
+            DrawTextW(impl_->tooltip_card_scratch.dc, copy.body, -1, &br,
+                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(impl_->tooltip_card_scratch.dc, prev);
+          }
+          impl_->cached_tip_target = active_tip;
+          impl_->cached_tip_dpi_milli = tip_dpi_milli;
+          impl_->cached_tip_card_w = card_w;
+          impl_->cached_tip_card_h = card_h;
+          card_ready = true;
+        } else {
+          impl_->cached_tip_target = TooltipTarget::None;
+          impl_->cached_tip_dpi_milli = 0;
+          impl_->cached_tip_card_w = 0;
+          impl_->cached_tip_card_h = 0;
+        }
+      }
+
+      if (card_ready) {
         // Smart placement: prefer above anchor, flip below near top edge, clamp horizontally.
         const float gap = sx(8.0f);
         const float edge_x = sx(12.0f);
@@ -2168,21 +2315,59 @@ void UiRenderer::render_hud_pill(DibSurface& surface, bool muted, bool transmitt
     }
   }
 
-  // Step 3: Render crisp text via grayscale anti-aliased scratch coverage -> alpha 0xFF.
-  if (impl_->hud_scratch.create(w, h)) {
+  // Step 3: Render crisp text via grayscale anti-aliased scratch coverage -> optical ink centering.
+  if (impl_->hud_scratch.create(w, h) && impl_->f_hud_aa != nullptr) {
     std::memset(impl_->hud_scratch.pixels, 0,
                 static_cast<size_t>(w) * static_cast<size_t>(h) * sizeof(uint32_t));
     const float text_x0 = dot_x + dot_r + 8.0f * dpi;
     const float text_x1 = static_cast<float>(w) - margin - 10.0f * dpi;
     if (text_x1 > text_x0 + 4.0f) {
-      draw_text_gdi(impl_->hud_scratch.dc, impl_->f_hud_aa, rgb(0xFF, 0xFF, 0xFF),
-                    {text_x0, margin + 0.8f * dpi, text_x1 - text_x0, ph}, label,
-                    DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
-      const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-      for (size_t i = 0; i < total; ++i) {
-        const uint8_t cov = static_cast<uint8_t>((impl_->hud_scratch.pixels[i] >> 8) & 0xFFu);
-        if (cov > 0) {
-          blend_pixel_premul(surface.pixels[i], text_col, static_cast<float>(cov) / 255.0f);
+      HGDIOBJ prev = SelectObject(impl_->hud_scratch.dc, impl_->f_hud_aa);
+      SetBkMode(impl_->hud_scratch.dc, TRANSPARENT);
+      SetTextColor(impl_->hud_scratch.dc, RGB(0xFF, 0xFF, 0xFF));
+      RECT tr{0, 0, w, h};
+      DrawTextW(impl_->hud_scratch.dc, label.c_str(), static_cast<int>(label.size()), &tr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+      SelectObject(impl_->hud_scratch.dc, prev);
+
+      int ink_min_x = w;
+      int ink_max_x = -1;
+      int ink_min_y = h;
+      int ink_max_y = -1;
+      for (int py = 0; py < h; ++py) {
+        const uint32_t* row =
+            impl_->hud_scratch.pixels + static_cast<size_t>(py) * static_cast<size_t>(w);
+        for (int px = 0; px < w; ++px) {
+          if (((row[px] >> 8) & 0xFFu) > 0u) {
+            ink_min_x = std::min(ink_min_x, px);
+            ink_max_x = std::max(ink_max_x, px);
+            ink_min_y = std::min(ink_min_y, py);
+            ink_max_y = std::max(ink_max_y, py);
+          }
+        }
+      }
+
+      if (ink_max_x >= ink_min_x && ink_max_y >= ink_min_y) {
+        const float target_cx = 0.5f * (text_x0 + text_x1);
+        const float target_cy = 0.5f * (margin + (static_cast<float>(h) - margin));
+        const float ink_cx = 0.5f * static_cast<float>(ink_min_x + ink_max_x) + 0.5f;
+        const float ink_cy = 0.5f * static_cast<float>(ink_min_y + ink_max_y) + 0.5f;
+        const int dx = static_cast<int>(std::lround(target_cx - ink_cx));
+        const int dy = static_cast<int>(std::lround(target_cy - ink_cy));
+
+        for (int py = ink_min_y; py <= ink_max_y; ++py) {
+          const int dst_y = py + dy;
+          if (dst_y < 0 || dst_y >= h) continue;
+          const uint32_t* src_row =
+              impl_->hud_scratch.pixels + static_cast<size_t>(py) * static_cast<size_t>(w);
+          uint32_t* dst_row = surface.pixels + static_cast<size_t>(dst_y) * static_cast<size_t>(w);
+          for (int px = ink_min_x; px <= ink_max_x; ++px) {
+            const uint8_t cov = static_cast<uint8_t>((src_row[px] >> 8) & 0xFFu);
+            if (cov == 0u) continue;
+            const int dst_x = px + dx;
+            if (dst_x < 0 || dst_x >= w) continue;
+            blend_pixel_premul(dst_row[dst_x], text_col, static_cast<float>(cov) / 255.0f);
+          }
         }
       }
     }
