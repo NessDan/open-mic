@@ -16,7 +16,7 @@ OpenMic is an ultra-lightweight native Windows (C++20 Win32) voice-activated Pus
 ## Deadlock Quick Setup
 1. Launch `open-mic.exe` and keep **Game PTT Key** set to `F13` (default) and **Mute Toggle Key** set to `V` (default, swallowed in-game).
 2. Open Deadlock → **Settings → Audio → Push-to-Talk**, click the bind slot, then click **Bind in Game (3s)** in OpenMic Studio — OpenMic taps `F13` after the 3-second countdown.
-3. Click **Auto-Calibrate (3s)** while silent in your room to set open/close thresholds automatically, then close the Studio window to leave OpenMic in the system tray.
+3. Click **Auto-Calibrate (3s)** while silent in your room to set open/close thresholds automatically, then minimize (`_`) the Studio window to leave OpenMic in the system tray (Close `X` quits OpenMic completely by default, or enable **Close to Tray**).
 
 ## Build & Test
 Requires CMake 3.20+ and Visual Studio 2022 (`x64` C++ toolset):

@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -76,6 +78,86 @@ void test_sound_player_synthesis_and_validation() {
   auto bad_truncated = bad;
   bad_truncated.pop_back();
   TEST_ASSERT(!openmic::SoundPlayer::validate_wav_header(bad_truncated));
+}
+
+void test_cue_stream_mixer_cold_primer_warm_crossfade_and_idle_stop() {
+  const auto unmute_wav = openmic::SoundPlayer::synthesize_cue_wav(openmic::CueType::Unmute, 80);
+  const auto mute_wav = openmic::SoundPlayer::synthesize_cue_wav(openmic::CueType::Mute, 80);
+  const auto ptt_wav = openmic::SoundPlayer::synthesize_cue_wav(openmic::CueType::PttOpen, 80);
+
+  const auto unmute_pcm = openmic::SoundPlayer::wav_bytes_to_float_stereo_48k(unmute_wav);
+  const auto mute_pcm = openmic::SoundPlayer::wav_bytes_to_float_stereo_48k(mute_wav);
+  const auto ptt_pcm = openmic::SoundPlayer::wav_bytes_to_float_stereo_48k(ptt_wav);
+
+  const size_t unmute_frames = unmute_pcm.size() / 2u;
+  const size_t mute_frames = mute_pcm.size() / 2u;
+  const size_t ptt_frames = ptt_pcm.size() / 2u;
+  TEST_ASSERT(unmute_frames > 7000);  // ~164 ms @ 48 kHz
+  TEST_ASSERT(mute_frames > 7500);    // ~172 ms @ 48 kHz
+  TEST_ASSERT(ptt_frames > 500);
+
+  // 1. Cold trigger prepends exact 65 ms hardware-wake primer, then outputs 100% of cue samples.
+  openmic::CueStreamMixer mixer;
+  TEST_ASSERT(mixer.trigger(openmic::CueType::Unmute, unmute_pcm.data(), unmute_frames,
+                            /*stream_was_cold=*/true));
+  TEST_ASSERT(mixer.is_active());
+  TEST_ASSERT(mixer.is_playing_primary_cue());
+
+  std::vector<float> primer_out(openmic::CueStreamMixer::kColdPrimerFrames * 2u, 0.0f);
+  TEST_ASSERT(mixer.render(primer_out.data(), openmic::CueStreamMixer::kColdPrimerFrames));
+  float primer_peak = 0.0f;
+  for (float s : primer_out) {
+    primer_peak = std::max(primer_peak, std::fabs(s));
+  }
+  // Primer must be non-zero (wakes DAC/APO) yet strictly sub-audible (<= -70 dBFS).
+  TEST_ASSERT(primer_peak > 1e-5f && primer_peak < 5e-4f);
+
+  // Cue frames immediately following the primer must match unmute_pcm sample-for-sample.
+  std::vector<float> cue_out(unmute_frames * 2u, 0.0f);
+  TEST_ASSERT(mixer.render(cue_out.data(), unmute_frames));
+  double max_diff = 0.0;
+  for (size_t i = 0; i < cue_out.size(); ++i) {
+    max_diff = std::max(max_diff, std::fabs(static_cast<double>(cue_out[i] - unmute_pcm[i])));
+  }
+  TEST_ASSERT_MSG(max_diff < 1e-6, "Cold cue must play 100% of chime samples after primer");
+
+  // 2. Warm trigger (quick succession) starts cue immediately at frame 0 with click-free crossfade.
+  TEST_ASSERT(mixer.trigger(openmic::CueType::Mute, mute_pcm.data(), mute_frames,
+                            /*stream_was_cold=*/false));
+  TEST_ASSERT(mixer.is_playing_primary_cue());
+
+  // PTT micro-pip must NOT interrupt an active Mute chime!
+  TEST_ASSERT(!mixer.trigger(openmic::CueType::PttOpen, ptt_pcm.data(), ptt_frames,
+                             /*stream_was_cold=*/false));
+
+  // Render first 512 frames of Mute, then immediately re-trigger Unmute warm to test crossfade.
+  std::vector<float> chunk(512u * 2u, 0.0f);
+  TEST_ASSERT(mixer.render(chunk.data(), 512));
+  const float prev_l = chunk[(512u - 1u) * 2u];
+  TEST_ASSERT(mixer.trigger(openmic::CueType::Unmute, unmute_pcm.data(), unmute_frames,
+                            /*stream_was_cold=*/false));
+  std::vector<float> xfade_out(256u * 2u, 0.0f);
+  TEST_ASSERT(mixer.render(xfade_out.data(), 256));
+  float max_step = std::fabs(xfade_out[0] - prev_l);
+  for (size_t i = 1; i < 256; ++i) {
+    max_step = std::max(max_step, std::fabs(xfade_out[i * 2u] - xfade_out[(i - 1) * 2u]));
+  }
+  TEST_ASSERT_MSG(max_step < 0.15f, "Warm re-trigger crossfade must avoid click discontinuities");
+
+  // 3. Drain remaining cue + 5.0 s warm-hold window -> must cleanly signal auto-stop at pure 0.0f.
+  std::vector<float> block(4800u * 2u, 0.0f);  // 100 ms blocks
+  bool running = true;
+  int blocks = 0;
+  while (running && blocks < 80) {
+    running = mixer.render(block.data(), 4800);
+    ++blocks;
+  }
+  TEST_ASSERT_MSG(!running, "Mixer must auto-stop after 5.0 s warm-hold drain");
+  TEST_ASSERT(blocks >= 48 && blocks <= 60);
+  // Final drained samples must be exact 0.0f so hardware stops silently.
+  for (size_t i = block.size() - 256; i < block.size(); ++i) {
+    TEST_ASSERT(block[i] == 0.0f);
+  }
 }
 
 struct SentKeyEvent {
@@ -392,6 +474,7 @@ void test_key_controller_capture_and_helpers() {
 
 void run_sound_and_key_tests() {
   test_sound_player_synthesis_and_validation();
+  test_cue_stream_mixer_cold_primer_warm_crossfade_and_idle_stop();
   test_key_controller_target_game_ptt_edges();
   test_key_controller_same_key_intercept();
   test_key_controller_printable_passthrough_vs_mouse4();

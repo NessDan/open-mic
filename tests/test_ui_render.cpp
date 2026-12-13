@@ -14,7 +14,7 @@ namespace {
 
 using namespace openmic;
 
-constexpr std::array<ControlId, 24> kAllInteractiveControls = {
+constexpr std::array<ControlId, 25> kAllInteractiveControls = {
     ControlId::MuteToggleBtn,        ControlId::AutoCalibrateBtn,  ControlId::OpenThresholdSlider,
     ControlId::CloseThresholdSlider, ControlId::VadModeToggle,     ControlId::HoldMsSlider,
     ControlId::ClickFilterSlider,    ControlId::DeviceCycleBtn,    ControlId::ChannelCycleBtn,
@@ -22,26 +22,44 @@ constexpr std::array<ControlId, 24> kAllInteractiveControls = {
     ControlId::MuteKeyBindBtn,       ControlId::SameAsPttBtn,      ControlId::SwallowKeyToggle,
     ControlId::ChatGuardToggle,      ControlId::FocusScopeToggle,  ControlId::AddFocusedGameBtn,
     ControlId::CueVolumeSlider,      ControlId::TestSoundBtn,      ControlId::PttClickCueToggle,
-    ControlId::HudModeCycleBtn,      ControlId::HudCornerCycleBtn, ControlId::StartupToggle,
+    ControlId::HudModeCycleBtn,      ControlId::HudCornerCycleBtn, ControlId::CloseToTrayToggle,
+    ControlId::StartupToggle,
 };
 
-constexpr std::array<TooltipTarget, 33> kAllTooltipTargets = {
-    TooltipTarget::MuteToggleBtn,       TooltipTarget::AutoCalibrateBtn,
-    TooltipTarget::OpenThresholdSlider, TooltipTarget::CloseThresholdSlider,
-    TooltipTarget::VadModeToggle,       TooltipTarget::HoldMsSlider,
-    TooltipTarget::ClickFilterSlider,   TooltipTarget::DeviceCycleBtn,
-    TooltipTarget::ChannelCycleBtn,     TooltipTarget::PttKeyBindBtn,
-    TooltipTarget::PttF13Btn,           TooltipTarget::BindInGameBtn,
-    TooltipTarget::MuteKeyBindBtn,      TooltipTarget::SameAsPttBtn,
-    TooltipTarget::SwallowKeyToggle,    TooltipTarget::ChatGuardToggle,
-    TooltipTarget::FocusScopeToggle,    TooltipTarget::AddFocusedGameBtn,
-    TooltipTarget::CueVolumeSlider,     TooltipTarget::TestSoundBtn,
-    TooltipTarget::PttClickCueToggle,   TooltipTarget::HudModeCycleBtn,
-    TooltipTarget::HudCornerCycleBtn,   TooltipTarget::StartupToggle,
-    TooltipTarget::HeaderStatePill,     TooltipTarget::HeaderScopeReadout,
-    TooltipTarget::ClickFilteredBadge,  TooltipTarget::VoiceConfidenceBadge,
-    TooltipTarget::NoiseFloorBadge,     TooltipTarget::CurrentDbReadout,
-    TooltipTarget::OscilloscopePlot,    TooltipTarget::LevelMeterStrip,
+constexpr std::array<TooltipTarget, 34> kAllTooltipTargets = {
+    TooltipTarget::MuteToggleBtn,
+    TooltipTarget::AutoCalibrateBtn,
+    TooltipTarget::OpenThresholdSlider,
+    TooltipTarget::CloseThresholdSlider,
+    TooltipTarget::VadModeToggle,
+    TooltipTarget::HoldMsSlider,
+    TooltipTarget::ClickFilterSlider,
+    TooltipTarget::DeviceCycleBtn,
+    TooltipTarget::ChannelCycleBtn,
+    TooltipTarget::PttKeyBindBtn,
+    TooltipTarget::PttF13Btn,
+    TooltipTarget::BindInGameBtn,
+    TooltipTarget::MuteKeyBindBtn,
+    TooltipTarget::SameAsPttBtn,
+    TooltipTarget::SwallowKeyToggle,
+    TooltipTarget::ChatGuardToggle,
+    TooltipTarget::FocusScopeToggle,
+    TooltipTarget::AddFocusedGameBtn,
+    TooltipTarget::CueVolumeSlider,
+    TooltipTarget::TestSoundBtn,
+    TooltipTarget::PttClickCueToggle,
+    TooltipTarget::HudModeCycleBtn,
+    TooltipTarget::HudCornerCycleBtn,
+    TooltipTarget::CloseToTrayToggle,
+    TooltipTarget::StartupToggle,
+    TooltipTarget::HeaderStatePill,
+    TooltipTarget::HeaderScopeReadout,
+    TooltipTarget::ClickFilteredBadge,
+    TooltipTarget::VoiceConfidenceBadge,
+    TooltipTarget::NoiseFloorBadge,
+    TooltipTarget::CurrentDbReadout,
+    TooltipTarget::OscilloscopePlot,
+    TooltipTarget::LevelMeterStrip,
     TooltipTarget::ActiveTargetsBox,
 };
 
@@ -205,9 +223,9 @@ void verify_studio_state(UiRenderer& renderer, const UiViewModel& vm, const wcha
   TEST_ASSERT_MSG(non_opaque_count == 0, "Studio DIB pixels must all have alpha 0xFF");
   TEST_ASSERT_MSG(sample_colors.size() >= 12, "Studio DIB must be non-blank with distinct tones");
 
-  // 2. All 24 interactive ControlIds emitted exactly once, within bounds, zero overlap.
+  // 2. All 25 interactive ControlIds emitted exactly once, within bounds, zero overlap.
   TEST_ASSERT_MSG(regions.size() == kAllInteractiveControls.size(),
-                  "Expected exactly 24 interactive control hit regions");
+                  "Expected exactly 25 interactive control hit regions");
 
   std::set<int> seen_ids;
   for (const auto& r : regions) {
@@ -381,7 +399,7 @@ void run_ui_render_tests() {
     std::vector<UiTooltipRegion> tip_regions;
     renderer.render_studio(base_surf, base_vm, 1.0f, &hit_regions, &tip_regions);
     TEST_ASSERT_MSG(tip_regions.size() == kAllTooltipTargets.size(),
-                    "Expected 33 tooltip regions when ClickFilteredBadge is visible");
+                    "Expected 34 tooltip regions when ClickFilteredBadge is visible");
 
     std::set<int> seen_tips;
     for (const auto& tr : tip_regions) {

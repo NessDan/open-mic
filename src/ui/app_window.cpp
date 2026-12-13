@@ -34,6 +34,7 @@ enum MenuCmd : UINT {
   kCmdCycleHud = 1005,
   kCmdToggleStartup = 1006,
   kCmdQuit = 1007,
+  kCmdToggleCloseToTray = 1008,
 };
 
 enum class TrayVisualState {
@@ -658,6 +659,14 @@ struct AppWindow::Impl {
         commit_config(cfg);
         break;
       }
+      case ControlId::CloseToTrayToggle: {
+        AppConfig cfg = snapshot_config();
+        cfg.close_to_tray = !cfg.close_to_tray;
+        commit_config(cfg);
+        set_toast_internal(cfg.close_to_tray ? L"Close [X] now hides to system tray"
+                                             : L"Close [X] now quits OpenMic");
+        break;
+      }
       case ControlId::StartupToggle: {
         AppConfig cfg = snapshot_config();
         cfg.launch_at_startup = !cfg.launch_at_startup;
@@ -697,6 +706,8 @@ struct AppWindow::Impl {
     }
     AppendMenuW(menu, MF_STRING | (cfg.hud_mode != HudMode::Off ? MF_CHECKED : MF_UNCHECKED),
                 kCmdCycleHud, hud_label);
+    AppendMenuW(menu, MF_STRING | (cfg.close_to_tray ? MF_CHECKED : MF_UNCHECKED),
+                kCmdToggleCloseToTray, L"Close [X] to Tray");
     AppendMenuW(menu, MF_STRING | (cfg.launch_at_startup ? MF_CHECKED : MF_UNCHECKED),
                 kCmdToggleStartup, L"Start with Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -902,8 +913,28 @@ struct AppWindow::Impl {
         return 0;
       }
 
+      case WM_SYSCOMMAND:
+        if ((wparam & 0xFFF0u) == SC_MINIMIZE) {
+          hide_to_tray_impl();
+          return 0;
+        }
+        break;
+
+      case WM_SIZE:
+        if (wparam == SIZE_MINIMIZED) {
+          hide_to_tray_impl();
+          return 0;
+        }
+        break;
+
       case WM_CLOSE:
-        hide_to_tray_impl();
+        if (snapshot_config().close_to_tray) {
+          hide_to_tray_impl();
+        } else if (callbacks.on_quit) {
+          callbacks.on_quit();
+        } else {
+          PostQuitMessage(0);
+        }
         return 0;
 
       case kMsgRefreshUi:
@@ -946,6 +977,9 @@ struct AppWindow::Impl {
             return 0;
           case kCmdCycleHud:
             handle_control_click(ControlId::HudModeCycleBtn);
+            return 0;
+          case kCmdToggleCloseToTray:
+            handle_control_click(ControlId::CloseToTrayToggle);
             return 0;
           case kCmdToggleStartup:
             handle_control_click(ControlId::StartupToggle);

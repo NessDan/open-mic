@@ -429,9 +429,9 @@ std::wstring format_hud_corner(HudCorner corner) {
     case HudCorner::TopRight:
       return L"POS: TOP-RIGHT";
     case HudCorner::BottomLeft:
-      return L"POS: BOTTOM-LEFT";
+      return L"POS: BOT-LEFT";
     case HudCorner::BottomRight:
-      return L"POS: BOTTOM-RIGHT";
+      return L"POS: BOT-RIGHT";
   }
   return L"POS: TOP-RIGHT";
 }
@@ -662,6 +662,8 @@ TooltipTarget UiRenderer::control_to_tooltip(ControlId id) {
       return TooltipTarget::HudModeCycleBtn;
     case ControlId::HudCornerCycleBtn:
       return TooltipTarget::HudCornerCycleBtn;
+    case ControlId::CloseToTrayToggle:
+      return TooltipTarget::CloseToTrayToggle;
     case ControlId::StartupToggle:
       return TooltipTarget::StartupToggle;
   }
@@ -762,6 +764,10 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
       return {L"HUD OVERLAY POSITION",
               L"Cycles which screen corner displays the click-through status pill to stay clear of "
               L"your game's minimap."};
+    case TooltipTarget::CloseToTrayToggle:
+      return {L"CLOSE [X] TO SYSTEM TRAY",
+              L"Off (default): Minimize [_] hides to the system tray and Close [X] quits OpenMic. "
+              L"On: Close [X] also hides to the tray."};
     case TooltipTarget::StartupToggle:
       return {L"LAUNCH ON WINDOWS STARTUP",
               L"Automatically starts OpenMic minimized in the system tray when you sign in to "
@@ -817,11 +823,11 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                                std::vector<UiTooltipRegion>* out_tooltips) {
   if (out_regions != nullptr) {
     out_regions->clear();
-    out_regions->reserve(24);
+    out_regions->reserve(25);
   }
   if (out_tooltips != nullptr) {
     out_tooltips->clear();
-    out_tooltips->reserve(33);
+    out_tooltips->reserve(34);
   }
   if (!surface.valid()) return;
 
@@ -829,7 +835,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
   impl_->ensure_fonts(dpi);
 
   std::vector<UiTooltipRegion> local_tips;
-  local_tips.reserve(33);
+  local_tips.reserve(34);
 
   auto sx = [dpi](float v) { return v * dpi; };
   auto srect = [dpi](float x, float y, float w, float h) -> RectF {
@@ -1522,8 +1528,8 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
   draw_toggle_btn(ControlId::PttClickCueToggle, srect(518.0f, 660.0f, 134.0f, 30.0f), L"PTT CLICK",
                   vm.config.ptt_click_cue);
 
-  // Row 2: HudModeCycleBtn, HudCornerCycleBtn, StartupToggle.
-  const RectF hud_mode_btn = srect(28.0f, 696.0f, 224.0f, 30.0f);
+  // Row 2: HudModeCycleBtn, HudCornerCycleBtn, CloseToTrayToggle, StartupToggle.
+  const RectF hud_mode_btn = srect(28.0f, 696.0f, 166.0f, 30.0f);
   emit_hit(ControlId::HudModeCycleBtn, hud_mode_btn);
   {
     const Color dot_col = vm.config.hud_mode == HudMode::Off      ? kInkDim
@@ -1539,9 +1545,11 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
         format_hud_mode(vm.config.hud_mode), DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
   }
 
-  draw_action_btn(ControlId::HudCornerCycleBtn, srect(262.0f, 696.0f, 188.0f, 30.0f),
+  draw_action_btn(ControlId::HudCornerCycleBtn, srect(202.0f, 696.0f, 144.0f, 30.0f),
                   format_hud_corner(vm.config.hud_corner), false);
-  draw_toggle_btn(ControlId::StartupToggle, srect(460.0f, 696.0f, 192.0f, 30.0f), L"RUN AT STARTUP",
+  draw_toggle_btn(ControlId::CloseToTrayToggle, srect(354.0f, 696.0f, 144.0f, 30.0f),
+                  L"CLOSE TO TRAY", vm.config.close_to_tray);
+  draw_toggle_btn(ControlId::StartupToggle, srect(506.0f, 696.0f, 146.0f, 30.0f), L"RUN AT STARTUP",
                   vm.config.launch_at_startup);
 
   // --------------------------------------------------------------------------
@@ -1553,9 +1561,12 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                   srect(32.0f, 738.0f, 632.0f, 20.0f), vm.status_toast,
                   DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
   } else {
+    const std::wstring footer_hint =
+        vm.config.close_to_tray
+            ? L"OPENMIC STUDIO  \u00B7  MINIMIZE [_] OR CLOSE [X] HIDES TO SYSTEM TRAY"
+            : L"OPENMIC STUDIO  \u00B7  MINIMIZE [_] HIDES TO TRAY  \u00B7  CLOSE [X] QUITS APP";
     draw_text_gdi(surface.dc, impl_->f_mono_tiny, rgb(0x6E, 0x6E, 0x68),
-                  srect(18.0f, 738.0f, 646.0f, 20.0f),
-                  L"OPENMIC STUDIO  ·  CLOSE WINDOW TO MINIMIZE TO SYSTEM TRAY",
+                  srect(18.0f, 738.0f, 646.0f, 20.0f), footer_hint,
                   DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
   }
 

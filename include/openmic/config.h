@@ -47,6 +47,7 @@ struct AppConfig {
 
   bool start_minimized = false;
   bool launch_at_startup = false;
+  bool close_to_tray = false;
 
   bool operator==(const AppConfig&) const = default;
 };

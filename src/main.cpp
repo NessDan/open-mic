@@ -435,7 +435,7 @@ int run_self_test() {
       std::vector<UiHitRegion> regions;
       renderer.render_studio(surface, vm, 1.0f, &regions);
       hit_region_count = regions.size();
-      ui_ok = surface.valid() && (hit_region_count == 24);
+      ui_ok = surface.valid() && (hit_region_count == 25);
       surface.destroy();
     }
   }

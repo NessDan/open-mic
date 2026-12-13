@@ -454,6 +454,7 @@ std::string serialize_config_ini(const AppConfig& cfg) {
   out += "\n[Window]\n";
   out += "start_minimized=" + std::string(cfg.start_minimized ? "true" : "false") + "\n";
   out += "launch_at_startup=" + std::string(cfg.launch_at_startup ? "true" : "false") + "\n";
+  out += "close_to_tray=" + std::string(cfg.close_to_tray ? "true" : "false") + "\n";
 
   return out;
 }
@@ -619,6 +620,10 @@ AppConfig parse_config_ini(std::string_view ini_text) {
       }
       if (iequals_ascii(key, "launch_at_startup")) {
         parse_bool(val, cfg.launch_at_startup);
+        continue;
+      }
+      if (iequals_ascii(key, "close_to_tray")) {
+        parse_bool(val, cfg.close_to_tray);
         continue;
       }
     }

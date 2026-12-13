@@ -91,6 +91,7 @@ enum class ControlId : int {
   PttClickCueToggle,
   HudModeCycleBtn,
   HudCornerCycleBtn,
+  CloseToTrayToggle,
   StartupToggle,
 };
 
@@ -120,6 +121,7 @@ enum class TooltipTarget : int {
   PttClickCueToggle,
   HudModeCycleBtn,
   HudCornerCycleBtn,
+  CloseToTrayToggle,
   StartupToggle,
   // Passive telemetry & status elements (9)
   HeaderStatePill,

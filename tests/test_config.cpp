@@ -30,6 +30,7 @@ void test_defaults_and_clamping() {
   TEST_ASSERT(def.ptt_vk == VK_F13);
   TEST_ASSERT(def.mute_vk == 'V');
   TEST_ASSERT(def.target_games.size() == 7);
+  TEST_ASSERT(!def.close_to_tray);
 
   openmic::AppConfig cfg;
   cfg.open_threshold_db = -2.0f;   // clamp -> -6
@@ -178,6 +179,7 @@ void test_utf8_and_ini_round_trip() {
   cfg.hud_corner = openmic::HudCorner::BottomLeft;
   cfg.start_minimized = true;
   cfg.launch_at_startup = true;
+  cfg.close_to_tray = true;
 
   const std::string ini = openmic::serialize_config_ini(cfg);
   TEST_ASSERT(ini.find("[Audio]") != std::string::npos);
