@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace openmic {
 namespace {
@@ -25,6 +26,12 @@ inline float clamp_f(float value, float lo, float hi) noexcept {
 
 inline float flush_denormal(float value) noexcept {
   return (std::fabs(value) < kDenormalThreshold || !std::isfinite(value)) ? 0.0f : value;
+}
+
+inline float sanitize_float(float raw_x) noexcept {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &raw_x, sizeof(bits));
+  return ((bits & 0x7F800000u) != 0x7F800000u) ? raw_x : 0.0f;
 }
 
 inline float linear_to_db(float amplitude) noexcept {
@@ -64,6 +71,9 @@ void VadProcessor::reset() {
   prev_rms_db_ = kMinDb;
   noise_floor_db_ = -65.0f;
   noise_floor_initialized_ = false;
+  cached_alpha_frame_ms_ = -1.0f;
+  cached_alpha_down_ = 0.05f;
+  cached_alpha_up_ = 0.0008f;
   gate_open_ = false;
   max_hold_tripped_ = false;
   onset_ms_ = 0.0f;
@@ -147,65 +157,100 @@ VadFrameResult VadProcessor::process(const float* mono_samples, size_t count,
   }
 
   const float frame_ms = 1000.0f * static_cast<float>(count) / static_cast<float>(sample_rate);
+  if (std::fabs(frame_ms - cached_alpha_frame_ms_) > 1e-4f) {
+    cached_alpha_frame_ms_ = frame_ms;
+    cached_alpha_down_ = scale_alpha_for_frame(0.05f, frame_ms);
+    cached_alpha_up_ = scale_alpha_for_frame(0.0008f, frame_ms);
+  }
   if (click_reject_cooldown_ms_ > 0.0f) {
     click_reject_cooldown_ms_ = std::max(0.0f, click_reject_cooldown_ms_ - frame_ms);
   }
 
   // Zero-allocation single-pass DSP feature extraction.
-  double raw_sum_sq = 0.0;
-  double sum_sq = 0.0;
-  double low_band_energy = 0.0;
-  double high_band_energy = 0.0;
-  double core_band_energy = 0.0;
+  float raw_sum_sq = 0.0f;
+  float sum_sq = 0.0f;
+  float low_band_energy = 0.0f;
+  float high_band_energy = 0.0f;
+  float core_band_energy = 0.0f;
   float peak = 0.0f;
   uint32_t zero_crossings = 0;
 
-  float z1 = hpf_z1_;
-  float z2 = hpf_z2_;
-  float lp = lp_state_;
-  float mid_lp = mid_lp_state_;
-  float prev_y = prev_filtered_sample_;
-
-  for (size_t i = 0; i < count; ++i) {
-    const float raw_x = mono_samples[i];
-    const float x = std::isfinite(raw_x) ? raw_x : 0.0f;
-    raw_sum_sq += static_cast<double>(x) * static_cast<double>(x);
-
-    // 80 Hz 2nd-order Butterworth High-Pass Biquad (Direct Form II Transposed).
-    const float y = hpf_b0_ * x + z1;
-    z1 = hpf_b1_ * x - hpf_a1_ * y + z2;
-    z2 = hpf_b2_ * x - hpf_a2_ * y;
-
-    const float abs_y = std::fabs(y);
-    if (abs_y > peak) {
-      peak = abs_y;
+  // Fast-path digital silence once IIR filter states have settled to zero.
+  bool all_zero_settled = false;
+  if (std::fabs(hpf_z1_) + std::fabs(hpf_z2_) + std::fabs(lp_state_) + std::fabs(mid_lp_state_) +
+          std::fabs(prev_filtered_sample_) <
+      1e-12f) {
+    all_zero_settled = true;
+    for (size_t i = 0; i < count; ++i) {
+      if (mono_samples[i] != 0.0f) {
+        all_zero_settled = false;
+        break;
+      }
     }
-    sum_sq += static_cast<double>(y) * static_cast<double>(y);
-
-    // 1-pole LP band split at 3200 Hz (vocal formants vs HF clicks) and 1200 Hz (vocal core).
-    lp += lp_alpha_ * (y - lp);
-    const float high = y - lp;
-    low_band_energy += static_cast<double>(lp) * static_cast<double>(lp);
-    high_band_energy += static_cast<double>(high) * static_cast<double>(high);
-
-    mid_lp += mid_lp_alpha_ * (y - mid_lp);
-    core_band_energy += static_cast<double>(mid_lp) * static_cast<double>(mid_lp);
-
-    if ((abs_y > 1e-5f || std::fabs(prev_y) > 1e-5f) && ((y >= 0.0f) != (prev_y >= 0.0f))) {
-      ++zero_crossings;
-    }
-    prev_y = y;
   }
 
-  hpf_z1_ = flush_denormal(z1);
-  hpf_z2_ = flush_denormal(z2);
-  lp_state_ = flush_denormal(lp);
-  mid_lp_state_ = flush_denormal(mid_lp);
-  prev_filtered_sample_ = flush_denormal(prev_y);
+  if (!all_zero_settled) {
+    float z1 = hpf_z1_;
+    float z2 = hpf_z2_;
+    float lp = lp_state_;
+    float mid_lp = mid_lp_state_;
+    float prev_y = prev_filtered_sample_;
 
-  const float raw_rms = static_cast<float>(std::sqrt(raw_sum_sq / static_cast<double>(count)));
+    const float b0 = hpf_b0_;
+    const float b1 = hpf_b1_;
+    const float b2 = hpf_b2_;
+    const float a1 = hpf_a1_;
+    const float a2 = hpf_a2_;
+    const float lp_a = lp_alpha_;
+    const float mid_a = mid_lp_alpha_;
+
+    for (size_t i = 0; i < count; ++i) {
+      const float x = sanitize_float(mono_samples[i]);
+      raw_sum_sq += x * x;
+
+      // 80 Hz 2nd-order Butterworth High-Pass Biquad (Direct Form II Transposed).
+      const float y = b0 * x + z1;
+      z1 = b1 * x - a1 * y + z2;
+      z2 = b2 * x - a2 * y;
+
+      const float abs_y = std::fabs(y);
+      if (abs_y > peak) {
+        peak = abs_y;
+      }
+      sum_sq += y * y;
+
+      // 1-pole LP band split at 3200 Hz (vocal formants vs HF clicks) and 1200 Hz (vocal core).
+      lp += lp_a * (y - lp);
+      const float high = y - lp;
+      low_band_energy += lp * lp;
+      high_band_energy += high * high;
+
+      mid_lp += mid_a * (y - mid_lp);
+      core_band_energy += mid_lp * mid_lp;
+
+      if ((abs_y > 1e-5f || std::fabs(prev_y) > 1e-5f) && ((y >= 0.0f) != (prev_y >= 0.0f))) {
+        ++zero_crossings;
+      }
+      prev_y = y;
+    }
+
+    hpf_z1_ = flush_denormal(z1);
+    hpf_z2_ = flush_denormal(z2);
+    lp_state_ = flush_denormal(lp);
+    mid_lp_state_ = flush_denormal(mid_lp);
+    prev_filtered_sample_ = flush_denormal(prev_y);
+  } else {
+    hpf_z1_ = 0.0f;
+    hpf_z2_ = 0.0f;
+    lp_state_ = 0.0f;
+    mid_lp_state_ = 0.0f;
+    prev_filtered_sample_ = 0.0f;
+  }
+
+  const float inv_count = 1.0f / static_cast<float>(count);
+  const float raw_rms = std::sqrt(raw_sum_sq * inv_count);
   const float raw_rms_db = linear_to_db(raw_rms);
-  const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count)));
+  const float rms = std::sqrt(sum_sq * inv_count);
   const float rms_db = linear_to_db(rms);
   const float peak_db = linear_to_db(peak);
   const float crest_factor = peak / (rms + 1e-6f);
@@ -229,9 +274,9 @@ VadFrameResult VadProcessor::process(const float* mono_samples, size_t count,
   }
 
   // Compute voice confidence (0.0 .. 1.0) from vocal band ratio, crest factor, ZCR, and SNR.
-  const double total_band_energy = low_band_energy + high_band_energy + 1e-12;
-  const float vocal_ratio = static_cast<float>(low_band_energy / total_band_energy);
-  const float core_ratio = static_cast<float>(core_band_energy / total_band_energy);
+  const float total_band_energy = low_band_energy + high_band_energy + 1e-12f;
+  const float vocal_ratio = low_band_energy / total_band_energy;
+  const float core_ratio = core_band_energy / total_band_energy;
   const float frame_sec = static_cast<float>(count) / static_cast<float>(sample_rate);
   const float zcr_hz =
       (frame_sec > 0.0f) ? (0.5f * static_cast<float>(zero_crossings) / frame_sec) : 0.0f;
@@ -272,14 +317,12 @@ VadFrameResult VadProcessor::process(const float* mono_samples, size_t count,
   // Update adaptive noise floor: fast downward tracking, very slow upward when closed & steady.
   if (noise_floor_initialized_) {
     if (clamped_rms_for_floor < noise_floor_db_) {
-      const float alpha_down = scale_alpha_for_frame(0.05f, frame_ms);
-      noise_floor_db_ += alpha_down * (clamped_rms_for_floor - noise_floor_db_);
+      noise_floor_db_ += cached_alpha_down_ * (clamped_rms_for_floor - noise_floor_db_);
     } else if (!gate_open_) {
       const bool loud_or_transient = (rms_db >= open_th) || (peak_db >= open_th + 3.0f) ||
                                      (crest_factor >= 4.5f) || ((rms_db - prev_rms_db_) > 6.0f);
       if (!loud_or_transient) {
-        const float alpha_up = scale_alpha_for_frame(0.0008f, frame_ms);
-        noise_floor_db_ += alpha_up * (clamped_rms_for_floor - noise_floor_db_);
+        noise_floor_db_ += cached_alpha_up_ * (clamped_rms_for_floor - noise_floor_db_);
       }
     }
     noise_floor_db_ = clamp_f(noise_floor_db_, kNoiseFloorMinDb, kNoiseFloorMaxDb);

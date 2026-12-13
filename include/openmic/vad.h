@@ -78,6 +78,9 @@ class VadProcessor {
   // Adaptive background noise floor estimator.
   float noise_floor_db_ = -65.0f;
   bool noise_floor_initialized_ = false;
+  float cached_alpha_frame_ms_ = -1.0f;
+  float cached_alpha_down_ = 0.05f;
+  float cached_alpha_up_ = 0.0008f;
 
   // Gate state and timers (milliseconds).
   bool gate_open_ = false;

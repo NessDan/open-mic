@@ -25,6 +25,9 @@ namespace {
 
 constexpr uint64_t kChatPauseAutoExpireMs = 15000;
 constexpr size_t kDispatchRingCapacity = 256;
+constexpr UINT kMsgSyncMouseHook = WM_APP + 42;
+
+bool is_mouse_vk(uint32_t vk) { return vk == VK_XBUTTON1 || vk == VK_XBUTTON2 || vk == VK_MBUTTON; }
 
 std::wstring_view extract_exe_basename(std::wstring_view path_or_name) {
   while (!path_or_name.empty() && (path_or_name.front() == L' ' || path_or_name.front() == L'\t')) {
@@ -224,7 +227,7 @@ struct KeyController::Impl {
   bool capturing_key = false;
   KeyCaptureCallback capture_cb;
 
-  // Atomic mirrors for lock-free reads and audio-thread fast-path.
+  // Atomic mirrors for lock-free reads, hook fast-reject, and audio-thread fast-path.
   std::atomic<bool> voice_active_atomic{false};
   std::atomic<bool> muted_atomic{false};
   std::atomic<bool> transmitting_atomic{false};
@@ -233,6 +236,11 @@ struct KeyController::Impl {
   std::atomic<uint64_t> chat_pause_start_atomic{0};
   std::atomic<bool> focused_is_target_atomic{false};
   std::atomic<bool> capturing_key_atomic{false};
+  std::atomic<uint32_t> mute_vk_atomic{'V'};
+  std::atomic<uint32_t> cough_mute_vk_atomic{0};
+  std::atomic<bool> chat_guard_armed_atomic{false};
+  std::atomic<bool> focus_global_atomic{false};
+  std::atomic<bool> want_mouse_hook_atomic{false};
 
   // Protected by callback_mutex.
   mutable std::mutex callback_mutex;
@@ -275,6 +283,17 @@ struct KeyController::Impl {
 
   bool is_scope_active_locked() const {
     return focus_scope == FocusScope::Global || focused_is_target;
+  }
+
+  void sync_mouse_hook_demand_locked() {
+    const bool want = is_mouse_vk(mute_vk) || is_mouse_vk(cough_mute_vk) || capturing_key;
+    const bool prev = want_mouse_hook_atomic.exchange(want, std::memory_order_acq_rel);
+    if (want != prev) {
+      const DWORD tid = hook_thread_id.load(std::memory_order_acquire);
+      if (tid != 0) {
+        PostThreadMessageW(tid, kMsgSyncMouseHook, 0, 0);
+      }
+    }
   }
 
   bool desired_transmit_locked() const {
@@ -530,6 +549,23 @@ struct KeyController::Impl {
       return false;
     }
 
+    // Lock-free fast-reject for unrelated or out-of-scope keystrokes before touching any mutex.
+    if (!capturing_key_atomic.load(std::memory_order_acquire)) {
+      const uint32_t mute_vk_fast = mute_vk_atomic.load(std::memory_order_acquire);
+      const uint32_t cough_vk_fast = cough_mute_vk_atomic.load(std::memory_order_acquire);
+      const bool matches_mute = vk_matches(ev.vk, mute_vk_fast);
+      const bool matches_cough = vk_matches(ev.vk, cough_vk_fast);
+      const bool matches_chat_guard = ev.is_down && (ev.vk == VK_RETURN || ev.vk == VK_ESCAPE) &&
+                                      chat_guard_armed_atomic.load(std::memory_order_acquire);
+      if (!matches_mute && !matches_cough && !matches_chat_guard) {
+        return false;
+      }
+      if (ev.is_down && !focus_global_atomic.load(std::memory_order_acquire) &&
+          !focused_is_target_atomic.load(std::memory_order_acquire)) {
+        return false;
+      }
+    }
+
     const uint64_t effective_now_ms = (!dry_run && ev.now_ms == 0) ? GetTickCount64() : ev.now_ms;
 
     ActionBatch batch;
@@ -545,6 +581,7 @@ struct KeyController::Impl {
         }
         capturing_key = false;
         capturing_key_atomic.store(false, std::memory_order_release);
+        sync_mouse_hook_demand_locked();
         KeyCaptureCallback cb = std::move(capture_cb);
         capture_cb = nullptr;
         if (ev.vk != VK_ESCAPE && cb) {
@@ -634,7 +671,6 @@ struct KeyController::Impl {
           ev.is_down = is_down;
           ev.is_injected = (kb->flags & LLKHF_INJECTED) != 0;
           ev.extra_info = kb->dwExtraInfo;
-          ev.now_ms = GetTickCount64();
           if (self->handle_key_event_core(ev)) {
             return 1;
           }
@@ -677,7 +713,6 @@ struct KeyController::Impl {
           ev.is_down = is_down;
           ev.is_injected = (ms->flags & LLMHF_INJECTED) != 0;
           ev.extra_info = ms->dwExtraInfo;
-          ev.now_ms = GetTickCount64();
           if (self->handle_key_event_core(ev)) {
             return 1;
           }
@@ -778,6 +813,14 @@ void KeyController::apply_config(const AppConfig& cfg) {
     impl_->focus_scope = cfg.focus_scope;
     impl_->target_games = cfg.target_games;
 
+    impl_->mute_vk_atomic.store(impl_->mute_vk, std::memory_order_release);
+    impl_->cough_mute_vk_atomic.store(impl_->cough_mute_vk, std::memory_order_release);
+    impl_->chat_guard_armed_atomic.store(impl_->chat_guard_enter && is_printable_vk(impl_->ptt_vk),
+                                         std::memory_order_release);
+    impl_->focus_global_atomic.store(impl_->focus_scope == FocusScope::Global,
+                                     std::memory_order_release);
+    impl_->sync_mouse_hook_demand_locked();
+
     if (!impl_->chat_guard_enter || !is_printable_vk(impl_->ptt_vk)) {
       impl_->chat_paused = false;
       impl_->chat_pause_start_ms = 0;
@@ -836,12 +879,14 @@ bool KeyController::start_hooks() {
 
     HINSTANCE mod = GetModuleHandleW(nullptr);
     HHOOK kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &Impl::low_level_keyboard_proc, mod, 0);
-    HHOOK mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, &Impl::low_level_mouse_proc, mod, 0);
+    const bool need_mouse = impl_->want_mouse_hook_atomic.load(std::memory_order_acquire);
+    HHOOK mouse_hook =
+        need_mouse ? SetWindowsHookExW(WH_MOUSE_LL, &Impl::low_level_mouse_proc, mod, 0) : nullptr;
     HWINEVENTHOOK win_hook =
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                         &Impl::win_event_foreground_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
 
-    const bool ok = (kb_hook != nullptr && mouse_hook != nullptr);
+    const bool ok = (kb_hook != nullptr && (!need_mouse || mouse_hook != nullptr));
     {
       std::lock_guard<std::mutex> lock(ready_mutex);
       installed_ok = ok;
@@ -860,6 +905,16 @@ bool KeyController::start_hooks() {
       }
 
       while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.hwnd == nullptr && msg.message == kMsgSyncMouseHook) {
+          const bool want_mouse = impl_->want_mouse_hook_atomic.load(std::memory_order_acquire);
+          if (want_mouse && mouse_hook == nullptr) {
+            mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, &Impl::low_level_mouse_proc, mod, 0);
+          } else if (!want_mouse && mouse_hook != nullptr) {
+            UnhookWindowsHookEx(mouse_hook);
+            mouse_hook = nullptr;
+          }
+          continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
       }
@@ -1012,6 +1067,7 @@ void KeyController::begin_key_capture(KeyCaptureCallback cb) {
   impl_->capture_cb = std::move(cb);
   impl_->capturing_key = true;
   impl_->capturing_key_atomic.store(true, std::memory_order_release);
+  impl_->sync_mouse_hook_demand_locked();
 }
 
 void KeyController::cancel_key_capture() {
@@ -1019,6 +1075,7 @@ void KeyController::cancel_key_capture() {
   impl_->capture_cb = nullptr;
   impl_->capturing_key = false;
   impl_->capturing_key_atomic.store(false, std::memory_order_release);
+  impl_->sync_mouse_hook_demand_locked();
 }
 
 bool KeyController::is_capturing_key() const {

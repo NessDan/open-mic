@@ -179,37 +179,123 @@ void draw_rounded_rect(DibSurface& s, RectF rect, float radius, Color fill, Colo
   if (x0 >= x1 || y0 >= y1) return;
 
   const bool has_border = border.a > 0 && border_w > 0.0f;
+  const float effective_bw = has_border ? border_w : 0.0f;
+  const uint32_t packed_fill = pack_bgra(fill.r, fill.g, fill.b, 0xFF);
+
+  auto shade_from_dist = [&](uint32_t& dst, float d) {
+    if (d > 1.0f) return;
+    const float outer_cov = clamp01(0.5f - d);
+    if (outer_cov <= 0.0f) return;
+    if (!has_border) {
+      if (fill.a > 0) {
+        blend_pixel_opaque(dst, fill, outer_cov);
+      }
+    } else {
+      const float inner_cov = clamp01(0.5f - (d + border_w));
+      if (inner_cov >= 0.999f) {
+        if (fill.a == 255) {
+          dst = packed_fill;
+        } else if (fill.a > 0) {
+          blend_pixel_opaque(dst, fill, 1.0f);
+        }
+      } else {
+        if (fill.a > 0 && inner_cov > 0.0f) {
+          blend_pixel_opaque(dst, fill, inner_cov);
+        }
+        const float border_cov = clamp01(outer_cov - inner_cov);
+        if (border_cov > 0.0f) {
+          blend_pixel_opaque(dst, border, border_cov);
+        }
+      }
+    }
+  };
+
+  // Horizontal bounds separating left/right corner/border zones from flat center span.
+  const float corner_pad_x = std::max(r, effective_bw) + 1.5f;
+  const float corner_pad_y = std::max(r, effective_bw) + 1.5f;
+  const int mid_x0 = std::clamp(static_cast<int>(std::ceil(rect.x + corner_pad_x)), x0, x1);
+  const int mid_x1 =
+      std::clamp(static_cast<int>(std::floor(rect.x + rect.w - corner_pad_x)), mid_x0, x1);
+  const int mid_y0 = std::clamp(static_cast<int>(std::ceil(rect.y + corner_pad_y)), y0, y1);
+  const int mid_y1 =
+      std::clamp(static_cast<int>(std::floor(rect.y + rect.h - corner_pad_y)), mid_y0, y1);
 
   for (int py = y0; py < y1; ++py) {
     uint32_t* row = s.pixels + static_cast<size_t>(py) * static_cast<size_t>(s.width);
     const float fy = static_cast<float>(py) + 0.5f;
-    for (int px = x0; px < x1; ++px) {
-      const float fx = static_cast<float>(px) + 0.5f;
-      const float d = sdf_rounded_box(fx, fy, cx, cy, hx, hy, r);
-      if (d > 1.0f) continue;
 
-      const float outer_cov = clamp01(0.5f - d);
-      if (outer_cov <= 0.0f) continue;
-
-      if (!has_border) {
-        if (fill.a > 0) {
-          blend_pixel_opaque(row[px], fill, outer_cov);
-        }
-      } else {
-        const float inner_cov = clamp01(0.5f - (d + border_w));
-        if (inner_cov >= 0.999f) {
-          if (fill.a > 0) {
+    if (py >= mid_y0 && py < mid_y1) {
+      // Middle band: qy < 0 everywhere, so d = |fx - cx| - hx (zero sqrt!).
+      for (int px = x0; px < mid_x0; ++px) {
+        const float fx = static_cast<float>(px) + 0.5f;
+        shade_from_dist(row[px], std::fabs(fx - cx) - hx);
+      }
+      if (mid_x0 < mid_x1 && fill.a > 0) {
+        if (fill.a == 255) {
+          std::fill(row + mid_x0, row + mid_x1, packed_fill);
+        } else {
+          for (int px = mid_x0; px < mid_x1; ++px) {
             blend_pixel_opaque(row[px], fill, 1.0f);
           }
-        } else {
-          if (fill.a > 0 && inner_cov > 0.0f) {
-            blend_pixel_opaque(row[px], fill, inner_cov);
-          }
-          const float border_cov = clamp01(outer_cov - inner_cov);
-          if (border_cov > 0.0f) {
-            blend_pixel_opaque(row[px], border, border_cov);
+        }
+      }
+      for (int px = mid_x1; px < x1; ++px) {
+        const float fx = static_cast<float>(px) + 0.5f;
+        shade_from_dist(row[px], std::fabs(fx - cx) - hx);
+      }
+    } else {
+      // Top/bottom bands: SDF with sqrt ONLY in the tiny left/right corner squares;
+      // the straight center strip between corners has constant d = |fy - cy| - hy!
+      for (int px = x0; px < mid_x0; ++px) {
+        const float fx = static_cast<float>(px) + 0.5f;
+        shade_from_dist(row[px], sdf_rounded_box(fx, fy, cx, cy, hx, hy, r));
+      }
+      if (mid_x0 < mid_x1) {
+        const float d_row = std::fabs(fy - cy) - hy;
+        if (d_row <= 1.0f) {
+          const float outer_cov = clamp01(0.5f - d_row);
+          if (outer_cov > 0.0f) {
+            if (!has_border) {
+              if (fill.a == 255 && outer_cov >= 0.999f) {
+                std::fill(row + mid_x0, row + mid_x1, packed_fill);
+              } else if (fill.a > 0) {
+                for (int px = mid_x0; px < mid_x1; ++px) {
+                  blend_pixel_opaque(row[px], fill, outer_cov);
+                }
+              }
+            } else {
+              const float inner_cov = clamp01(0.5f - (d_row + border_w));
+              if (inner_cov >= 0.999f) {
+                if (fill.a == 255) {
+                  std::fill(row + mid_x0, row + mid_x1, packed_fill);
+                } else if (fill.a > 0) {
+                  for (int px = mid_x0; px < mid_x1; ++px) {
+                    blend_pixel_opaque(row[px], fill, 1.0f);
+                  }
+                }
+              } else {
+                const float border_cov = clamp01(outer_cov - inner_cov);
+                if (inner_cov <= 0.0f && border.a == 255 && border_cov >= 0.999f) {
+                  std::fill(row + mid_x0, row + mid_x1,
+                            pack_bgra(border.r, border.g, border.b, 0xFF));
+                } else {
+                  for (int px = mid_x0; px < mid_x1; ++px) {
+                    if (fill.a > 0 && inner_cov > 0.0f) {
+                      blend_pixel_opaque(row[px], fill, inner_cov);
+                    }
+                    if (border_cov > 0.0f) {
+                      blend_pixel_opaque(row[px], border, border_cov);
+                    }
+                  }
+                }
+              }
+            }
           }
         }
+      }
+      for (int px = mid_x1; px < x1; ++px) {
+        const float fx = static_cast<float>(px) + 0.5f;
+        shade_from_dist(row[px], sdf_rounded_box(fx, fy, cx, cy, hx, hy, r));
       }
     }
   }
@@ -305,20 +391,22 @@ void draw_segment_aa(DibSurface& s, float x0, float y0, float x1, float y1, floa
   const float dx = x1 - x0;
   const float dy = y1 - y0;
   const float len2 = dx * dx + dy * dy;
+  const float inv_len2 = (len2 > 1e-6f) ? (1.0f / len2) : 0.0f;
+  const float max_r = half_thick + 1.0f;
+  const float max_r2 = max_r * max_r;
 
   for (int py = cy0; py < cy1; ++py) {
     uint32_t* row = s.pixels + static_cast<size_t>(py) * static_cast<size_t>(s.width);
     const float fy = static_cast<float>(py) + 0.5f;
+    const float py_off = fy - y0;
     for (int px = cx0; px < cx1; ++px) {
       const float fx = static_cast<float>(px) + 0.5f;
-      float t = 0.0f;
-      if (len2 > 1e-6f) {
-        t = clamp01(((fx - x0) * dx + (fy - y0) * dy) / len2);
-      }
-      const float nx = x0 + dx * t;
-      const float ny = y0 + dy * t;
-      const float dist = std::sqrt((fx - nx) * (fx - nx) + (fy - ny) * (fy - ny)) - half_thick;
-      if (dist < 1.0f) {
+      const float t = (inv_len2 > 0.0f) ? clamp01(((fx - x0) * dx + py_off * dy) * inv_len2) : 0.0f;
+      const float ddx = fx - (x0 + dx * t);
+      const float ddy = fy - (y0 + dy * t);
+      const float dist2 = ddx * ddx + ddy * ddy;
+      if (dist2 < max_r2) {
+        const float dist = std::sqrt(dist2) - half_thick;
         blend_pixel_opaque(row[px], c, clamp01(0.5f - dist));
       }
     }
@@ -547,9 +635,46 @@ struct UiRenderer::Impl {
   HFONT f_mono_tiny = nullptr;
   HFONT f_hud_aa = nullptr;
 
+  struct StaticChromeKey {
+    AppConfig config{};
+    bool transmitting = false;
+    bool muted = false;
+    bool cough_muted = false;
+    bool chat_paused = false;
+    bool calibrating = false;
+    int cal_progress_milli = 0;
+    bool click_rejected = false;
+    bool device_connected = false;
+    int bind_countdown_sec = 0;
+    int add_game_countdown_sec = 0;
+    std::wstring active_device_name;
+    std::wstring focused_exe_name;
+    ControlId hovered_control = ControlId::None;
+    ControlId active_drag_control = ControlId::None;
+    bool capturing_ptt_key = false;
+    bool capturing_mute_key = false;
+    std::wstring status_toast;
+    int dpi_milli = 0;
+    int width = 0;
+    int height = 0;
+
+    bool operator==(const StaticChromeKey&) const = default;
+  };
+
   DibSurface hud_scratch;
   DibSurface tooltip_text_scratch;
   DibSurface tooltip_card_scratch;
+
+  DibSurface static_chrome;
+  StaticChromeKey cached_chrome_key{};
+  bool has_cached_chrome = false;
+  std::vector<UiHitRegion> cached_hit_regions;
+  std::vector<UiTooltipRegion> cached_tooltip_regions;
+  HBITMAP last_surface_bitmap = nullptr;
+  const uint32_t* last_surface_pixels = nullptr;
+  int last_surface_w = 0;
+  int last_surface_h = 0;
+  bool last_surface_had_tooltip = false;
 
   ~Impl() { release_fonts(); }
 
@@ -609,6 +734,15 @@ void UiRenderer::release_caches() {
   impl_->hud_scratch.destroy();
   impl_->tooltip_text_scratch.destroy();
   impl_->tooltip_card_scratch.destroy();
+  impl_->static_chrome.destroy();
+  impl_->has_cached_chrome = false;
+  impl_->cached_hit_regions.clear();
+  impl_->cached_tooltip_regions.clear();
+  impl_->last_surface_bitmap = nullptr;
+  impl_->last_surface_pixels = nullptr;
+  impl_->last_surface_w = 0;
+  impl_->last_surface_h = 0;
+  impl_->last_surface_had_tooltip = false;
   impl_->release_fonts();
 }
 
@@ -823,34 +957,18 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                                std::vector<UiTooltipRegion>* out_tooltips) {
   if (out_regions != nullptr) {
     out_regions->clear();
-    out_regions->reserve(25);
   }
   if (out_tooltips != nullptr) {
     out_tooltips->clear();
-    out_tooltips->reserve(34);
   }
   if (!surface.valid()) return;
 
   const float dpi = std::clamp(dpi_scale, 0.75f, 4.0f);
   impl_->ensure_fonts(dpi);
 
-  std::vector<UiTooltipRegion> local_tips;
-  local_tips.reserve(34);
-
   auto sx = [dpi](float v) { return v * dpi; };
   auto srect = [dpi](float x, float y, float w, float h) -> RectF {
     return {x * dpi, y * dpi, w * dpi, h * dpi};
-  };
-  auto emit_tooltip = [&local_tips](TooltipTarget target, RectF r) {
-    if (target != TooltipTarget::None) {
-      local_tips.push_back({target, r});
-    }
-  };
-  auto emit_hit = [out_regions, &emit_tooltip](ControlId id, RectF r) {
-    if (out_regions != nullptr) {
-      out_regions->push_back({id, r});
-    }
-    emit_tooltip(control_to_tooltip(id), r);
   };
   auto is_hot = [&vm](ControlId id) {
     return vm.hovered_control == id || vm.active_drag_control == id;
@@ -862,114 +980,672 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     return is_hot(id) ? kControlHoverBg : base;
   };
 
-  // Clear entire canvas with warm obsidian.
-  fill_solid_opaque(surface, kCanvasBg);
+  // Build key for static chrome layer (everything except live oscilloscope/meter telemetry &
+  // floating tooltip popover).
+  Impl::StaticChromeKey chrome_key;
+  chrome_key.config = vm.config;
+  chrome_key.transmitting = vm.transmitting;
+  chrome_key.muted = vm.muted;
+  chrome_key.cough_muted = vm.cough_muted;
+  chrome_key.chat_paused = vm.chat_paused;
+  chrome_key.calibrating = vm.calibrating;
+  chrome_key.cal_progress_milli =
+      vm.calibrating ? static_cast<int>(std::lround(clamp01(vm.calibration_progress) * 1000.0f))
+                     : 0;
+  chrome_key.click_rejected = vm.click_rejected;
+  chrome_key.device_connected = vm.device_connected;
+  chrome_key.bind_countdown_sec = vm.bind_countdown_sec;
+  chrome_key.add_game_countdown_sec = vm.add_game_countdown_sec;
+  chrome_key.active_device_name = vm.active_device_name;
+  chrome_key.focused_exe_name = vm.focused_exe_name;
+  chrome_key.hovered_control = vm.hovered_control;
+  chrome_key.active_drag_control = vm.active_drag_control;
+  chrome_key.capturing_ptt_key = vm.capturing_ptt_key;
+  chrome_key.capturing_mute_key = vm.capturing_mute_key;
+  chrome_key.status_toast = vm.status_toast;
+  chrome_key.dpi_milli = static_cast<int>(std::lround(dpi * 1000.0f));
+  chrome_key.width = surface.width;
+  chrome_key.height = surface.height;
 
-  // --------------------------------------------------------------------------
-  // 1. HEADER STRIP (y = 12..74)
-  // --------------------------------------------------------------------------
-  Color state_accent = kAccentLive;
-  Color state_bg = rgb(0x13, 0x22, 0x1A);
-  Color state_border = rgb(0x23, 0x5E, 0x3D);
-  std::wstring state_label = L"LISTENING";
+  const RectF scope_box = srect(28.0f, 112.0f, 624.0f, 92.0f);
+  const RectF plot = srect(60.0f, 117.0f, 586.0f, 82.0f);
+  const float track_x = sx(80.0f);
+  const float track_w = sx(338.0f);
+  const RectF meter_rect = {track_x, sx(211.0f), track_w, sx(10.0f)};
 
-  if (vm.muted) {
-    state_accent = kAccentMuted;
-    state_bg = rgb(0x29, 0x13, 0x15);
-    state_border = rgb(0x7A, 0x28, 0x2D);
-    state_label = L"MUTED";
-  } else if (vm.cough_muted) {
-    state_accent = kAccentMuted;
-    state_bg = rgb(0x29, 0x13, 0x15);
-    state_border = rgb(0x7A, 0x28, 0x2D);
-    state_label = L"COUGH MUTED";
-  } else if (vm.chat_paused) {
-    state_accent = kAccentAmber;
-    state_bg = rgb(0x28, 0x1F, 0x10);
-    state_border = rgb(0x7D, 0x55, 0x16);
-    state_label = L"CHAT PAUSED";
-  } else if (vm.transmitting) {
-    state_accent = kAccentTx;
-    state_bg = rgb(0x2B, 0x18, 0x0E);
-    state_border = rgb(0x9A, 0x3C, 0x08);
-    state_label = L"TRANSMITTING [" + format_vk_label(vm.config.ptt_vk) + L"]";
+  auto db_to_plot_y = [&plot](float db) -> float {
+    const float norm = clamp01((db - (-60.0f)) / 60.0f);
+    return plot.y + plot.h - norm * plot.h;
+  };
+  auto db_to_meter_x = [track_x, track_w](float db) -> float {
+    const float norm = clamp01((db - (-60.0f)) / 60.0f);
+    return track_x + norm * track_w;
+  };
+
+  const bool need_rebuild_chrome = !impl_->has_cached_chrome || !impl_->static_chrome.valid() ||
+                                   !(impl_->cached_chrome_key == chrome_key);
+
+  if (need_rebuild_chrome) {
+    if (!impl_->static_chrome.create(surface.width, surface.height)) {
+      return;
+    }
+    DibSurface& chrome = impl_->static_chrome;
+    impl_->cached_hit_regions.clear();
+    impl_->cached_hit_regions.reserve(25);
+    impl_->cached_tooltip_regions.clear();
+    impl_->cached_tooltip_regions.reserve(34);
+
+    auto emit_tooltip = [this](TooltipTarget target, RectF r) {
+      if (target != TooltipTarget::None) {
+        impl_->cached_tooltip_regions.push_back({target, r});
+      }
+    };
+    auto emit_hit = [this, &emit_tooltip](ControlId id, RectF r) {
+      impl_->cached_hit_regions.push_back({id, r});
+      emit_tooltip(control_to_tooltip(id), r);
+    };
+
+    // Clear entire canvas with warm obsidian.
+    fill_solid_opaque(chrome, kCanvasBg);
+
+    // --------------------------------------------------------------------------
+    // 1. HEADER STRIP (y = 12..74)
+    // --------------------------------------------------------------------------
+    Color state_accent = kAccentLive;
+    Color state_bg = rgb(0x13, 0x22, 0x1A);
+    Color state_border = rgb(0x23, 0x5E, 0x3D);
+    std::wstring state_label = L"LISTENING";
+
+    if (vm.muted) {
+      state_accent = kAccentMuted;
+      state_bg = rgb(0x29, 0x13, 0x15);
+      state_border = rgb(0x7A, 0x28, 0x2D);
+      state_label = L"MUTED";
+    } else if (vm.cough_muted) {
+      state_accent = kAccentMuted;
+      state_bg = rgb(0x29, 0x13, 0x15);
+      state_border = rgb(0x7A, 0x28, 0x2D);
+      state_label = L"COUGH MUTED";
+    } else if (vm.chat_paused) {
+      state_accent = kAccentAmber;
+      state_bg = rgb(0x28, 0x1F, 0x10);
+      state_border = rgb(0x7D, 0x55, 0x16);
+      state_label = L"CHAT PAUSED";
+    } else if (vm.transmitting) {
+      state_accent = kAccentTx;
+      state_bg = rgb(0x2B, 0x18, 0x0E);
+      state_border = rgb(0x9A, 0x3C, 0x08);
+      state_label = L"TRANSMITTING [" + format_vk_label(vm.config.ptt_vk) + L"]";
+    }
+
+    // Wordmark + brand LED.
+    draw_led_dot(chrome, sx(24.0f), sx(28.0f), sx(4.5f), state_accent, true);
+    draw_text_gdi(chrome.dc, impl_->f_wordmark, kInkPrimary, srect(36.0f, 15.0f, 160.0f, 27.0f),
+                  L"OPENMIC", DT_LEFT | DT_VCENTER);
+
+    // Active scope readout underneath wordmark.
+    std::wstring scope_line;
+    Color scope_ink = kInkSecondary;
+    if (vm.config.focus_scope == FocusScope::Global) {
+      scope_line = L"SCOPE: GLOBAL";
+    } else if (!vm.focused_exe_name.empty()) {
+      scope_line = L"TARGET: " + vm.focused_exe_name;
+      scope_ink = rgb(0xB8, 0xB8, 0xB2);
+    } else {
+      scope_line = L"TARGET: GAMES ONLY";
+    }
+    const RectF scope_readout_rect = srect(18.0f, 44.0f, 222.0f, 18.0f);
+    emit_tooltip(TooltipTarget::HeaderScopeReadout, scope_readout_rect);
+    draw_text_gdi(chrome.dc, impl_->f_mono_small, scope_ink, scope_readout_rect, scope_line,
+                  DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+
+    // Live state pill (center).
+    const RectF state_pill = srect(248.0f, 19.0f, 264.0f, 36.0f);
+    emit_tooltip(TooltipTarget::HeaderStatePill, state_pill);
+    draw_rounded_rect(chrome, state_pill, sx(18.0f), state_bg, state_border, sx(1.0f));
+    draw_led_dot(chrome, state_pill.x + sx(18.0f), state_pill.y + state_pill.h * 0.5f, sx(4.2f),
+                 state_accent, true);
+    draw_text_gdi(chrome.dc, impl_->f_label_bold, kInkPrimary,
+                  {state_pill.x + sx(30.0f), state_pill.y, state_pill.w - sx(40.0f), state_pill.h},
+                  state_label, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+
+    // Tactile MUTE / UNMUTE button.
+    const RectF mute_btn = srect(524.0f, 18.0f, 140.0f, 38.0f);
+    emit_hit(ControlId::MuteToggleBtn, mute_btn);
+    const Color mute_fill = vm.muted ? (is_hot(ControlId::MuteToggleBtn) ? rgb(0x4A, 0x1A, 0x1E)
+                                                                         : rgb(0x39, 0x15, 0x18))
+                                     : fill_for(ControlId::MuteToggleBtn, rgb(0x22, 0x22, 0x20));
+    const Color mute_border =
+        vm.muted ? (is_hot(ControlId::MuteToggleBtn) ? rgb(0xFF, 0x6B, 0x70) : kAccentMuted)
+                 : border_for(ControlId::MuteToggleBtn, rgb(0x3B, 0x3B, 0x37));
+    draw_rounded_rect(chrome, mute_btn, sx(5.0f), mute_fill, mute_border, sx(1.0f));
+    draw_led_dot(chrome, mute_btn.x + sx(18.0f), mute_btn.y + mute_btn.h * 0.5f, sx(4.0f),
+                 vm.muted ? kAccentMuted : kInkSecondary, vm.muted);
+    draw_text_gdi(chrome.dc, impl_->f_label_bold, kInkPrimary,
+                  {mute_btn.x + sx(28.0f), mute_btn.y, mute_btn.w - sx(36.0f), mute_btn.h},
+                  vm.muted ? L"UNMUTE" : L"MUTE MIC", DT_CENTER | DT_VCENTER);
+
+    // Subtle header divider.
+    draw_hline(chrome, sx(16.0f), sx(664.0f), sx(72.0f), kBorderSubtle);
+
+    // --------------------------------------------------------------------------
+    // 2. OSCILLOSCOPE & DUAL-THRESHOLD STAGE (static backdrop + sliders)
+    // --------------------------------------------------------------------------
+    const RectF scope_card = srect(16.0f, 82.0f, 648.0f, 200.0f);
+    draw_rounded_rect(chrome, scope_card, sx(6.0f), kCardBg, kBorderHairline, sx(1.0f));
+
+    draw_text_gdi(chrome.dc, impl_->f_section, kInkSecondary, srect(28.0f, 89.0f, 220.0f, 18.0f),
+                  L"INPUT MONITOR & GATE", DT_LEFT | DT_VCENTER);
+
+    // Register tooltip hit regions for dynamic telemetry badges & scope elements.
+    if (vm.click_rejected) {
+      emit_tooltip(TooltipTarget::ClickFilteredBadge, srect(274.0f, 89.0f, 108.0f, 18.0f));
+    }
+    emit_tooltip(TooltipTarget::VoiceConfidenceBadge, srect(388.0f, 89.0f, 84.0f, 18.0f));
+    emit_tooltip(TooltipTarget::NoiseFloorBadge, srect(478.0f, 89.0f, 96.0f, 18.0f));
+    emit_tooltip(TooltipTarget::CurrentDbReadout, srect(578.0f, 88.0f, 74.0f, 20.0f));
+    emit_tooltip(TooltipTarget::OscilloscopePlot, scope_box);
+    emit_tooltip(TooltipTarget::LevelMeterStrip, srect(28.0f, 210.0f, 462.0f, 13.0f));
+
+    // Bake static oscilloscope frame, gridlines, dB scale labels, and LEVEL trough once.
+    draw_rounded_rect(chrome, scope_box, sx(4.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
+    for (int i = 1; i <= 5; ++i) {
+      const float gx = plot.x + plot.w * (static_cast<float>(i) / 6.0f);
+      draw_vline(chrome, gx, plot.y, plot.y + plot.h, rgb(0x16, 0x16, 0x14));
+    }
+    constexpr std::array<int, 4> kGridDbs = {-12, -24, -36, -48};
+    for (int db_val : kGridDbs) {
+      const float gy = db_to_plot_y(static_cast<float>(db_val));
+      draw_hline(chrome, plot.x, plot.x + plot.w, gy, rgb(0x1C, 0x1C, 0x1A));
+      wchar_t gbuf[12]{};
+      std::swprintf(gbuf, 12, L"%d", db_val);
+      draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kInkDim,
+                    {scope_box.x + sx(4.0f), gy - sx(6.0f), sx(24.0f), sx(12.0f)}, gbuf,
+                    DT_RIGHT | DT_VCENTER);
+    }
+    draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kInkDim, srect(28.0f, 210.0f, 48.0f, 12.0f),
+                  L"LEVEL", DT_LEFT | DT_VCENTER);
+    draw_rounded_rect(chrome, meter_rect, sx(3.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
+
+    // Helper to draw aligned threshold slider row.
+    auto draw_threshold_slider = [&](ControlId id, RectF row_rect, const wchar_t* label,
+                                     float db_val, Color accent) {
+      emit_hit(id, row_rect);
+      const bool hot = is_hot(id);
+      if (hot) {
+        draw_rounded_rect(chrome, row_rect, sx(4.0f), rgb(0x1C, 0x1C, 0x1A), kBorderSubtle,
+                          sx(1.0f));
+      }
+      draw_text_gdi(chrome.dc, impl_->f_micro, accent,
+                    {row_rect.x + sx(2.0f), row_rect.y, sx(46.0f), row_rect.h}, label,
+                    DT_LEFT | DT_VCENTER);
+
+      const float cy = row_rect.y + row_rect.h * 0.5f;
+      const RectF track = {track_x, cy - sx(2.5f), track_w, sx(5.0f)};
+      draw_rounded_rect(chrome, track, sx(2.5f), kTrackTrough, rgb(0, 0, 0, 0), 0.0f);
+
+      const float thumb_x = db_to_meter_x(db_val);
+      const float fill_w = std::max(0.0f, thumb_x - track.x);
+      if (fill_w > 0.5f) {
+        draw_rounded_rect(chrome, {track.x, track.y, fill_w, track.h}, sx(2.5f),
+                          lerp_color(kTrackTrough, accent, 0.65f), rgb(0, 0, 0, 0), 0.0f);
+      }
+
+      const float thumb_w = sx(10.0f);
+      const float thumb_h = sx(14.0f);
+      const RectF thumb = {thumb_x - thumb_w * 0.5f, cy - thumb_h * 0.5f, thumb_w, thumb_h};
+      draw_rounded_rect(chrome, thumb, sx(3.0f), hot ? kInkPrimary : accent,
+                        hot ? accent : kInkPrimary, sx(1.0f));
+
+      draw_text_gdi(chrome.dc, impl_->f_mono_small, kInkPrimary,
+                    {track_x + track_w + sx(6.0f), row_rect.y, sx(66.0f), row_rect.h},
+                    format_db(db_val, 1), DT_RIGHT | DT_VCENTER);
+    };
+
+    draw_threshold_slider(ControlId::OpenThresholdSlider, srect(28.0f, 225.0f, 462.0f, 22.0f),
+                          L"OPEN", vm.config.open_threshold_db, kAccentTx);
+    draw_threshold_slider(ControlId::CloseThresholdSlider, srect(28.0f, 250.0f, 462.0f, 22.0f),
+                          L"CLOSE", vm.config.close_threshold_db, kAccentLive);
+
+    // AUTO-CALIBRATE (3s) tactile hardware button.
+    const RectF cal_btn = srect(502.0f, 213.0f, 150.0f, 59.0f);
+    emit_hit(ControlId::AutoCalibrateBtn, cal_btn);
+    {
+      const bool hot = is_hot(ControlId::AutoCalibrateBtn);
+      const Color cal_bg = vm.calibrating ? rgb(0x28, 0x1E, 0x0D)
+                                          : (hot ? rgb(0x26, 0x20, 0x15) : rgb(0x1B, 0x18, 0x12));
+      const Color cal_border =
+          vm.calibrating ? kAccentAmber : (hot ? kAccentAmber : rgb(0x4E, 0x3B, 0x1A));
+      draw_rounded_rect(chrome, cal_btn, sx(5.0f), cal_bg, cal_border, sx(1.0f));
+
+      if (vm.calibrating) {
+        const float prog = clamp01(vm.calibration_progress);
+        const RectF prog_bar = {cal_btn.x + sx(8.0f), cal_btn.y + cal_btn.h - sx(10.0f),
+                                cal_btn.w - sx(16.0f), sx(4.0f)};
+        draw_rounded_rect(chrome, prog_bar, sx(2.0f), kTrackTrough, rgb(0, 0, 0, 0), 0.0f);
+        if (prog > 0.01f) {
+          draw_rounded_rect(chrome, {prog_bar.x, prog_bar.y, prog_bar.w * prog, prog_bar.h},
+                            sx(2.0f), kAccentAmber, rgb(0, 0, 0, 0), 0.0f);
+        }
+        draw_text_gdi(chrome.dc, impl_->f_label_bold, kAccentAmber,
+                      {cal_btn.x, cal_btn.y + sx(7.0f), cal_btn.w, sx(18.0f)}, L"CALIBRATING...",
+                      DT_CENTER | DT_VCENTER);
+        wchar_t pbuf[16]{};
+        std::swprintf(pbuf, 16, L"%d%%", static_cast<int>(std::lround(prog * 100.0f)));
+        draw_text_gdi(chrome.dc, impl_->f_mono_small, kInkPrimary,
+                      {cal_btn.x, cal_btn.y + sx(25.0f), cal_btn.w, sx(18.0f)}, pbuf,
+                      DT_CENTER | DT_VCENTER);
+      } else {
+        draw_text_gdi(chrome.dc, impl_->f_label_bold, kInkPrimary,
+                      {cal_btn.x, cal_btn.y + sx(10.0f), cal_btn.w, sx(20.0f)}, L"AUTO-CALIBRATE",
+                      DT_CENTER | DT_VCENTER);
+        draw_text_gdi(chrome.dc, impl_->f_mono_tiny, rgb(0xD4, 0x9B, 0x3A),
+                      {cal_btn.x, cal_btn.y + sx(32.0f), cal_btn.w, sx(16.0f)}, L"3s NOISE FLOOR",
+                      DT_CENTER | DT_VCENTER);
+      }
+    }
+
+    // --------------------------------------------------------------------------
+    // 3. VOICE DETECTION & AUDIO INPUT CARD (y = 292..436)
+    // --------------------------------------------------------------------------
+    const RectF voice_card = srect(16.0f, 292.0f, 648.0f, 144.0f);
+    draw_rounded_rect(chrome, voice_card, sx(6.0f), kCardBg, kBorderHairline, sx(1.0f));
+    draw_text_gdi(chrome.dc, impl_->f_section, kInkSecondary, srect(28.0f, 299.0f, 300.0f, 16.0f),
+                  L"VOICE DETECTION & AUDIO INPUT", DT_LEFT | DT_VCENTER);
+
+    // VadModeToggle
+    const RectF vad_btn = srect(28.0f, 321.0f, 198.0f, 48.0f);
+    emit_hit(ControlId::VadModeToggle, vad_btn);
+    {
+      const bool smart = (vm.config.vad_mode == VadMode::SmartVoice);
+      draw_rounded_rect(
+          chrome, vad_btn, sx(4.0f), fill_for(ControlId::VadModeToggle),
+          border_for(ControlId::VadModeToggle, smart ? rgb(0x23, 0x5A, 0x3A) : kBorderHairline),
+          sx(1.0f));
+      draw_text_gdi(chrome.dc, impl_->f_micro, kInkSecondary,
+                    {vad_btn.x + sx(10.0f), vad_btn.y + sx(5.0f), vad_btn.w - sx(20.0f), sx(14.0f)},
+                    L"VAD ENGINE", DT_LEFT | DT_VCENTER);
+      draw_led_dot(chrome, vad_btn.x + sx(16.0f), vad_btn.y + sx(32.0f), sx(3.8f),
+                   smart ? kAccentLive : kAccentAmber, smart);
+      draw_text_gdi(
+          chrome.dc, impl_->f_label_bold, kInkPrimary,
+          {vad_btn.x + sx(26.0f), vad_btn.y + sx(21.0f), vad_btn.w - sx(34.0f), sx(22.0f)},
+          smart ? L"SMART VOICE VAD" : L"RAW dB GATE", DT_LEFT | DT_VCENTER);
+    }
+
+    auto draw_card_slider = [&](ControlId id, RectF rect, const wchar_t* title,
+                                const std::wstring& value_text, float norm, Color accent) {
+      emit_hit(id, rect);
+      const bool hot = is_hot(id);
+      draw_rounded_rect(chrome, rect, sx(4.0f), fill_for(id), border_for(id), sx(1.0f));
+      draw_text_gdi(chrome.dc, impl_->f_micro, kInkSecondary,
+                    {rect.x + sx(10.0f), rect.y + sx(6.0f), rect.w * 0.56f, sx(16.0f)}, title,
+                    DT_LEFT | DT_VCENTER);
+      draw_text_gdi(
+          chrome.dc, impl_->f_mono_small, kInkPrimary,
+          {rect.x + rect.w * 0.50f, rect.y + sx(6.0f), rect.w * 0.50f - sx(10.0f), sx(16.0f)},
+          value_text, DT_RIGHT | DT_VCENTER);
+
+      const float tx = rect.x + sx(12.0f);
+      const float tw = rect.w - sx(24.0f);
+      const float ty = rect.y + sx(33.0f);
+      draw_rounded_rect(chrome, {tx, ty - sx(2.5f), tw, sx(5.0f)}, sx(2.5f), kTrackTrough,
+                        rgb(0, 0, 0, 0), 0.0f);
+      const float clamped_n = clamp01(norm);
+      const float thumb_x = tx + clamped_n * tw;
+      if (thumb_x - tx > 0.5f) {
+        draw_rounded_rect(chrome, {tx, ty - sx(2.5f), thumb_x - tx, sx(5.0f)}, sx(2.5f),
+                          lerp_color(kTrackTrough, accent, 0.72f), rgb(0, 0, 0, 0), 0.0f);
+      }
+      draw_circle_aa(chrome, thumb_x, ty, sx(hot ? 6.0f : 5.2f), hot ? kInkPrimary : accent);
+      draw_circle_aa(chrome, thumb_x, ty, sx(2.0f), kCardBg);
+    };
+
+    {
+      wchar_t hbuf[24]{};
+      std::swprintf(hbuf, 24, L"%d ms", vm.config.hold_ms);
+      const float norm = (static_cast<float>(vm.config.hold_ms) - 50.0f) / (1500.0f - 50.0f);
+      draw_card_slider(ControlId::HoldMsSlider, srect(238.0f, 321.0f, 201.0f, 48.0f), L"HOLD TAIL",
+                       hbuf, norm, kAccentTx);
+    }
+    {
+      wchar_t cbuf[24]{};
+      if (vm.config.attack_confirm_ms <= 0) {
+        std::swprintf(cbuf, 24, L"0 ms (OFF)");
+      } else {
+        std::swprintf(cbuf, 24, L"%d ms", vm.config.attack_confirm_ms);
+      }
+      const float norm = static_cast<float>(vm.config.attack_confirm_ms) / 60.0f;
+      draw_card_slider(ControlId::ClickFilterSlider, srect(451.0f, 321.0f, 201.0f, 48.0f),
+                       L"CLICK FILTER", cbuf, norm, kAccentAmber);
+    }
+
+    // Row 2: DeviceCycleBtn & ChannelCycleBtn.
+    const RectF dev_btn = srect(28.0f, 379.0f, 412.0f, 45.0f);
+    emit_hit(ControlId::DeviceCycleBtn, dev_btn);
+    {
+      draw_rounded_rect(chrome, dev_btn, sx(4.0f), fill_for(ControlId::DeviceCycleBtn),
+                        border_for(ControlId::DeviceCycleBtn), sx(1.0f));
+      draw_led_dot(chrome, dev_btn.x + sx(14.0f), dev_btn.y + sx(12.0f), sx(3.0f),
+                   vm.device_connected ? kAccentLive : kAccentMuted, vm.device_connected);
+      draw_text_gdi(chrome.dc, impl_->f_micro, kInkSecondary,
+                    {dev_btn.x + sx(22.0f), dev_btn.y + sx(5.0f), sx(180.0f), sx(14.0f)},
+                    L"INPUT MICROPHONE", DT_LEFT | DT_VCENTER);
+      draw_text_gdi(
+          chrome.dc, impl_->f_mono_tiny, kInkDim,
+          {dev_btn.x + dev_btn.w - sx(100.0f), dev_btn.y + sx(5.0f), sx(90.0f), sx(14.0f)},
+          L"CYCLE [CLICK]", DT_RIGHT | DT_VCENTER);
+      const std::wstring dev_name =
+          vm.active_device_name.empty() ? L"System Default Microphone" : vm.active_device_name;
+      draw_text_gdi(
+          chrome.dc, impl_->f_mono, kInkPrimary,
+          {dev_btn.x + sx(10.0f), dev_btn.y + sx(21.0f), dev_btn.w - sx(20.0f), sx(20.0f)},
+          dev_name, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    const RectF ch_btn = srect(452.0f, 379.0f, 200.0f, 45.0f);
+    emit_hit(ControlId::ChannelCycleBtn, ch_btn);
+    {
+      draw_rounded_rect(chrome, ch_btn, sx(4.0f), fill_for(ControlId::ChannelCycleBtn),
+                        border_for(ControlId::ChannelCycleBtn), sx(1.0f));
+      draw_text_gdi(chrome.dc, impl_->f_micro, kInkSecondary,
+                    {ch_btn.x + sx(10.0f), ch_btn.y + sx(5.0f), ch_btn.w - sx(20.0f), sx(14.0f)},
+                    L"INPUT CHANNEL", DT_LEFT | DT_VCENTER);
+      draw_text_gdi(chrome.dc, impl_->f_mono_bold, kInkPrimary,
+                    {ch_btn.x + sx(10.0f), ch_btn.y + sx(21.0f), ch_btn.w - sx(20.0f), sx(20.0f)},
+                    format_channel_mode(vm.config.channel_mode),
+                    DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    // --------------------------------------------------------------------------
+    // 4. KEYBINDS & TARGET GAMES CARD (y = 446..626)
+    // --------------------------------------------------------------------------
+    const RectF keys_card = srect(16.0f, 446.0f, 648.0f, 180.0f);
+    draw_rounded_rect(chrome, keys_card, sx(6.0f), kCardBg, kBorderHairline, sx(1.0f));
+    draw_text_gdi(chrome.dc, impl_->f_section, kInkSecondary, srect(28.0f, 453.0f, 300.0f, 16.0f),
+                  L"KEYBINDS & TARGET GAMES", DT_LEFT | DT_VCENTER);
+
+    auto draw_keybind_btn = [&](ControlId id, RectF rect, const wchar_t* prefix, uint32_t vk,
+                                bool capturing, Color cap_accent) {
+      emit_hit(id, rect);
+      const Color bg = capturing ? rgb(0x2C, 0x19, 0x0E) : fill_for(id);
+      const Color bd = capturing ? cap_accent : border_for(id);
+      draw_rounded_rect(chrome, rect, sx(4.0f), bg, bd, sx(1.0f));
+      draw_text_gdi(chrome.dc, impl_->f_micro, kInkSecondary,
+                    {rect.x + sx(10.0f), rect.y, sx(68.0f), rect.h}, prefix, DT_LEFT | DT_VCENTER);
+      const RectF cap = {rect.x + sx(82.0f), rect.y + sx(7.0f), rect.w - sx(92.0f),
+                         rect.h - sx(14.0f)};
+      draw_rounded_rect(chrome, cap, sx(3.0f), kRecessedBg,
+                        capturing ? cap_accent : kBorderHairline, sx(1.0f));
+      draw_text_gdi(chrome.dc, impl_->f_mono_bold, capturing ? cap_accent : kInkPrimary, cap,
+                    capturing ? L"PRESS KEY..." : format_vk_label(vk),
+                    DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+    };
+
+    auto draw_action_btn = [&](ControlId id, RectF rect, const std::wstring& label, bool active,
+                               Color active_accent = kAccentTx) {
+      emit_hit(id, rect);
+      const Color bg = active ? lerp_color(kControlBg, active_accent, 0.16f) : fill_for(id);
+      const Color bd = active ? active_accent : border_for(id);
+      draw_rounded_rect(chrome, rect, sx(4.0f), bg, bd, sx(1.0f));
+      draw_text_gdi(chrome.dc, impl_->f_label_bold, active ? active_accent : kInkPrimary, rect,
+                    label, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
+    };
+
+    auto draw_toggle_btn = [&](ControlId id, RectF rect, const wchar_t* label, bool on,
+                               Color on_color = kAccentLive) {
+      emit_hit(id, rect);
+      const Color bd =
+          border_for(id, on ? lerp_color(kBorderHairline, on_color, 0.45f) : kBorderHairline);
+      draw_rounded_rect(chrome, rect, sx(4.0f), fill_for(id), bd, sx(1.0f));
+      draw_led_dot(chrome, rect.x + sx(14.0f), rect.y + rect.h * 0.5f, sx(3.5f),
+                   on ? on_color : kInkDim, on);
+      draw_text_gdi(chrome.dc, impl_->f_label_bold, on ? kInkPrimary : kInkSecondary,
+                    {rect.x + sx(24.0f), rect.y, rect.w - sx(30.0f), rect.h}, label,
+                    DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    };
+
+    // Row 1: PTT Key, USE F13, BIND IN GAME (3s).
+    draw_keybind_btn(ControlId::PttKeyBindBtn, srect(28.0f, 475.0f, 260.0f, 40.0f), L"PTT KEY",
+                     vm.config.ptt_vk, vm.capturing_ptt_key, kAccentTx);
+    {
+      const RectF f13_rect = srect(298.0f, 475.0f, 130.0f, 40.0f);
+      const bool is_f13 = (vm.config.ptt_vk == VK_F13);
+      emit_hit(ControlId::PttF13Btn, f13_rect);
+      draw_rounded_rect(
+          chrome, f13_rect, sx(4.0f),
+          fill_for(ControlId::PttF13Btn, is_f13 ? rgb(0x21, 0x21, 0x1F) : kControlBg),
+          border_for(ControlId::PttF13Btn, is_f13 ? rgb(0x4A, 0x4A, 0x45) : kBorderHairline),
+          sx(1.0f));
+      if (is_f13) {
+        draw_led_dot(chrome, f13_rect.x + sx(18.0f), f13_rect.y + f13_rect.h * 0.5f, sx(3.2f),
+                     kAccentLive, false);
+        draw_text_gdi(chrome.dc, impl_->f_label_bold, kInkPrimary,
+                      {f13_rect.x + sx(24.0f), f13_rect.y, f13_rect.w - sx(32.0f), f13_rect.h},
+                      L"USE F13", DT_CENTER | DT_VCENTER);
+      } else {
+        draw_text_gdi(chrome.dc, impl_->f_label_bold, kInkPrimary, f13_rect, L"USE F13",
+                      DT_CENTER | DT_VCENTER);
+      }
+    }
+    {
+      std::wstring bind_lbl = L"BIND IN GAME (3s)";
+      if (vm.bind_countdown_sec > 0) {
+        bind_lbl = L"SENDING IN " + std::to_wstring(vm.bind_countdown_sec) + L"s...";
+      }
+      draw_action_btn(ControlId::BindInGameBtn, srect(438.0f, 475.0f, 214.0f, 40.0f), bind_lbl,
+                      vm.bind_countdown_sec > 0, kAccentAmber);
+    }
+
+    // Row 2: MUTE Key, SAME AS PTT, SWALLOW KEY, CHAT GUARD.
+    draw_keybind_btn(ControlId::MuteKeyBindBtn, srect(28.0f, 523.0f, 186.0f, 40.0f), L"MUTE KEY",
+                     vm.config.mute_vk, vm.capturing_mute_key, kAccentMuted);
+    draw_action_btn(ControlId::SameAsPttBtn, srect(224.0f, 523.0f, 134.0f, 40.0f), L"SAME AS PTT",
+                    vm.config.mute_vk != 0 && vm.config.mute_vk == vm.config.ptt_vk, kAccentLive);
+    draw_toggle_btn(ControlId::SwallowKeyToggle, srect(368.0f, 523.0f, 137.0f, 40.0f),
+                    L"SWALLOW KEY", vm.config.swallow_mute_key);
+    draw_toggle_btn(ControlId::ChatGuardToggle, srect(515.0f, 523.0f, 137.0f, 40.0f), L"CHAT GUARD",
+                    vm.config.chat_guard_enter);
+
+    // Row 3: FOCUS SCOPE, + ADD GAME (3s), Target List Preview.
+    const RectF scope_btn = srect(28.0f, 571.0f, 166.0f, 43.0f);
+    emit_hit(ControlId::FocusScopeToggle, scope_btn);
+    {
+      const bool targeted = (vm.config.focus_scope == FocusScope::TargetGamesOnly);
+      draw_rounded_rect(chrome, scope_btn, sx(4.0f), fill_for(ControlId::FocusScopeToggle),
+                        border_for(ControlId::FocusScopeToggle,
+                                   targeted ? rgb(0x23, 0x5A, 0x3A) : rgb(0x5C, 0x45, 0x1A)),
+                        sx(1.0f));
+      draw_text_gdi(
+          chrome.dc, impl_->f_micro, kInkSecondary,
+          {scope_btn.x + sx(10.0f), scope_btn.y + sx(5.0f), scope_btn.w - sx(20.0f), sx(13.0f)},
+          L"FOCUS SCOPE", DT_LEFT | DT_VCENTER);
+      draw_led_dot(chrome, scope_btn.x + sx(15.0f), scope_btn.y + sx(29.5f), sx(3.5f),
+                   targeted ? kAccentLive : kAccentAmber, true);
+      draw_text_gdi(
+          chrome.dc, impl_->f_label_bold, kInkPrimary,
+          {scope_btn.x + sx(25.0f), scope_btn.y + sx(20.5f), scope_btn.w - sx(32.0f), sx(18.0f)},
+          targeted ? L"TARGET GAMES" : L"GLOBAL", DT_LEFT | DT_VCENTER);
+    }
+
+    {
+      std::wstring add_lbl = L"+ ADD GAME (3s)";
+      if (vm.add_game_countdown_sec > 0) {
+        add_lbl = L"CAPTURE IN " + std::to_wstring(vm.add_game_countdown_sec) + L"s...";
+      }
+      draw_action_btn(ControlId::AddFocusedGameBtn, srect(204.0f, 571.0f, 152.0f, 43.0f), add_lbl,
+                      vm.add_game_countdown_sec > 0, kAccentAmber);
+    }
+
+    const RectF target_box = srect(366.0f, 571.0f, 286.0f, 43.0f);
+    emit_tooltip(TooltipTarget::ActiveTargetsBox, target_box);
+    draw_rounded_rect(chrome, target_box, sx(4.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
+    {
+      wchar_t hdr[48]{};
+      if (vm.config.focus_scope == FocusScope::Global) {
+        std::swprintf(hdr, 48, L"ALL WINDOWS ACTIVE (%zu SAVED)", vm.config.target_games.size());
+      } else {
+        std::swprintf(hdr, 48, L"ACTIVE TARGETS (%zu)", vm.config.target_games.size());
+      }
+      draw_text_gdi(
+          chrome.dc, impl_->f_mono_tiny, kInkSecondary,
+          {target_box.x + sx(10.0f), target_box.y + sx(5.0f), target_box.w - sx(20.0f), sx(14.0f)},
+          hdr, DT_LEFT | DT_VCENTER);
+
+      std::wstring joined;
+      for (size_t i = 0; i < vm.config.target_games.size(); ++i) {
+        if (i > 0) joined += L", ";
+        joined += vm.config.target_games[i];
+      }
+      if (joined.empty()) joined = L"(none configured)";
+      draw_text_gdi(
+          chrome.dc, impl_->f_mono_small, rgb(0xBE, 0xBE, 0xB8),
+          {target_box.x + sx(10.0f), target_box.y + sx(20.0f), target_box.w - sx(20.0f), sx(18.0f)},
+          joined, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    // --------------------------------------------------------------------------
+    // 5. AUDIO CUES, HUD & SYSTEM CARD (y = 636..734)
+    // --------------------------------------------------------------------------
+    const RectF sys_card = srect(16.0f, 636.0f, 648.0f, 98.0f);
+    draw_rounded_rect(chrome, sys_card, sx(6.0f), kCardBg, kBorderHairline, sx(1.0f));
+    draw_text_gdi(chrome.dc, impl_->f_section, kInkSecondary, srect(28.0f, 642.0f, 300.0f, 15.0f),
+                  L"AUDIO CUES, HUD & SYSTEM", DT_LEFT | DT_VCENTER);
+
+    // Row 1: CueVolumeSlider, TestSoundBtn, PttClickCueToggle.
+    const RectF vol_rect = srect(28.0f, 660.0f, 344.0f, 30.0f);
+    emit_hit(ControlId::CueVolumeSlider, vol_rect);
+    {
+      const bool hot = is_hot(ControlId::CueVolumeSlider);
+      draw_rounded_rect(chrome, vol_rect, sx(4.0f), fill_for(ControlId::CueVolumeSlider),
+                        border_for(ControlId::CueVolumeSlider), sx(1.0f));
+      draw_text_gdi(chrome.dc, impl_->f_micro, kInkSecondary,
+                    {vol_rect.x + sx(10.0f), vol_rect.y, sx(56.0f), vol_rect.h}, L"CUE VOL",
+                    DT_LEFT | DT_VCENTER);
+
+      const float tx = vol_rect.x + sx(68.0f);
+      const float tw = vol_rect.w - sx(122.0f);
+      const float cy = vol_rect.y + vol_rect.h * 0.5f;
+      draw_rounded_rect(chrome, {tx, cy - sx(2.5f), tw, sx(5.0f)}, sx(2.5f), kTrackTrough,
+                        rgb(0, 0, 0, 0), 0.0f);
+      const float norm = clamp01(static_cast<float>(vm.config.cue_volume_pct) / 100.0f);
+      const float thumb_x = tx + norm * tw;
+      if (thumb_x - tx > 0.5f) {
+        draw_rounded_rect(chrome, {tx, cy - sx(2.5f), thumb_x - tx, sx(5.0f)}, sx(2.5f),
+                          lerp_color(kTrackTrough, kInkPrimary, 0.72f), rgb(0, 0, 0, 0), 0.0f);
+      }
+      draw_circle_aa(chrome, thumb_x, cy, sx(hot ? 5.8f : 5.0f), hot ? kAccentTx : kInkPrimary);
+      draw_circle_aa(chrome, thumb_x, cy, sx(1.8f), kCardBg);
+
+      wchar_t vbuf[16]{};
+      std::swprintf(vbuf, 16, L"%d%%", std::clamp(vm.config.cue_volume_pct, 0, 100));
+      draw_text_gdi(chrome.dc, impl_->f_mono_small, kInkPrimary,
+                    {vol_rect.x + vol_rect.w - sx(48.0f), vol_rect.y, sx(38.0f), vol_rect.h}, vbuf,
+                    DT_RIGHT | DT_VCENTER);
+    }
+
+    draw_action_btn(ControlId::TestSoundBtn, srect(382.0f, 660.0f, 126.0f, 30.0f), L"TEST CUE",
+                    false);
+    draw_toggle_btn(ControlId::PttClickCueToggle, srect(518.0f, 660.0f, 134.0f, 30.0f),
+                    L"PTT CLICK", vm.config.ptt_click_cue);
+
+    // Row 2: HudModeCycleBtn, HudCornerCycleBtn, CloseToTrayToggle, StartupToggle.
+    const RectF hud_mode_btn = srect(28.0f, 696.0f, 166.0f, 30.0f);
+    emit_hit(ControlId::HudModeCycleBtn, hud_mode_btn);
+    {
+      const Color dot_col = vm.config.hud_mode == HudMode::Off      ? kInkDim
+                            : vm.config.hud_mode == HudMode::Always ? kAccentLive
+                                                                    : kAccentMuted;
+      draw_rounded_rect(chrome, hud_mode_btn, sx(4.0f), fill_for(ControlId::HudModeCycleBtn),
+                        border_for(ControlId::HudModeCycleBtn), sx(1.0f));
+      draw_led_dot(chrome, hud_mode_btn.x + sx(14.0f), hud_mode_btn.y + hud_mode_btn.h * 0.5f,
+                   sx(3.5f), dot_col, vm.config.hud_mode != HudMode::Off);
+      draw_text_gdi(
+          chrome.dc, impl_->f_label_bold, kInkPrimary,
+          {hud_mode_btn.x + sx(25.0f), hud_mode_btn.y, hud_mode_btn.w - sx(33.0f), hud_mode_btn.h},
+          format_hud_mode(vm.config.hud_mode), DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    draw_action_btn(ControlId::HudCornerCycleBtn, srect(202.0f, 696.0f, 144.0f, 30.0f),
+                    format_hud_corner(vm.config.hud_corner), false);
+    draw_toggle_btn(ControlId::CloseToTrayToggle, srect(354.0f, 696.0f, 144.0f, 30.0f),
+                    L"CLOSE TO TRAY", vm.config.close_to_tray);
+    draw_toggle_btn(ControlId::StartupToggle, srect(506.0f, 696.0f, 146.0f, 30.0f),
+                    L"RUN AT STARTUP", vm.config.launch_at_startup);
+
+    // --------------------------------------------------------------------------
+    // 6. BOTTOM STATUS / TOAST STRIP (y = 738..758)
+    // --------------------------------------------------------------------------
+    if (!vm.status_toast.empty()) {
+      draw_led_dot(chrome, sx(22.0f), sx(748.0f), sx(3.0f), kAccentAmber, true);
+      draw_text_gdi(chrome.dc, impl_->f_mono_small, rgb(0xE8, 0xE8, 0xE2),
+                    srect(32.0f, 738.0f, 632.0f, 20.0f), vm.status_toast,
+                    DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    } else {
+      const std::wstring footer_hint =
+          vm.config.close_to_tray
+              ? L"OPENMIC STUDIO  \u00B7  MINIMIZE [_] OR CLOSE [X] HIDES TO SYSTEM TRAY"
+              : L"OPENMIC STUDIO  \u00B7  MINIMIZE [_] HIDES TO TRAY  \u00B7  CLOSE [X] QUITS APP";
+      draw_text_gdi(chrome.dc, impl_->f_mono_tiny, rgb(0x6E, 0x6E, 0x68),
+                    srect(18.0f, 738.0f, 646.0f, 20.0f), footer_hint,
+                    DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    // Restore 0xFF alpha once across the static chrome layer.
+    const size_t total_px = static_cast<size_t>(chrome.width) * static_cast<size_t>(chrome.height);
+    for (size_t i = 0; i < total_px; ++i) {
+      chrome.pixels[i] |= 0xFF000000u;
+    }
+    impl_->cached_chrome_key = std::move(chrome_key);
+    impl_->has_cached_chrome = true;
   }
 
-  // Wordmark + brand LED.
-  draw_led_dot(surface, sx(24.0f), sx(28.0f), sx(4.5f), state_accent, true);
-  draw_text_gdi(surface.dc, impl_->f_wordmark, kInkPrimary, srect(36.0f, 15.0f, 160.0f, 27.0f),
-                L"OPENMIC", DT_LEFT | DT_VCENTER);
+  // Determine whether a floating tooltip popover will render this frame.
+  const TooltipTarget active_tip = (vm.hovered_tooltip != TooltipTarget::None)
+                                       ? vm.hovered_tooltip
+                                       : control_to_tooltip(vm.hovered_control);
+  const float tip_alpha = clamp01(vm.tooltip_opacity);
+  const bool drawing_tooltip = (active_tip != TooltipTarget::None && tip_alpha > 0.01f &&
+                                vm.active_drag_control == ControlId::None &&
+                                !vm.capturing_ptt_key && !vm.capturing_mute_key);
 
-  // Active scope readout underneath wordmark.
-  std::wstring scope_line;
-  Color scope_ink = kInkSecondary;
-  if (vm.config.focus_scope == FocusScope::Global) {
-    scope_line = L"SCOPE: GLOBAL";
-  } else if (!vm.focused_exe_name.empty()) {
-    scope_line = L"TARGET: " + vm.focused_exe_name;
-    scope_ink = rgb(0xB8, 0xB8, 0xB2);
+  const int dyn_y0 = std::max(0, static_cast<int>(std::floor(sx(86.0f))));
+  const int dyn_y1 = std::min(surface.height, static_cast<int>(std::ceil(sx(224.0f))));
+  const bool partial_blit_ok = !need_rebuild_chrome && !impl_->last_surface_had_tooltip &&
+                               !drawing_tooltip && (surface.bitmap == impl_->last_surface_bitmap) &&
+                               (surface.pixels == impl_->last_surface_pixels) &&
+                               (surface.width == impl_->last_surface_w) &&
+                               (surface.height == impl_->last_surface_h);
+
+  if (partial_blit_ok) {
+    if (dyn_y1 > dyn_y0) {
+      const size_t offset = static_cast<size_t>(dyn_y0) * static_cast<size_t>(surface.width);
+      const size_t count =
+          static_cast<size_t>(dyn_y1 - dyn_y0) * static_cast<size_t>(surface.width);
+      std::memcpy(surface.pixels + offset, impl_->static_chrome.pixels + offset,
+                  count * sizeof(uint32_t));
+    }
   } else {
-    scope_line = L"TARGET: GAMES ONLY";
+    const size_t total_px =
+        static_cast<size_t>(surface.width) * static_cast<size_t>(surface.height);
+    std::memcpy(surface.pixels, impl_->static_chrome.pixels, total_px * sizeof(uint32_t));
   }
-  const RectF scope_readout_rect = srect(18.0f, 44.0f, 222.0f, 18.0f);
-  emit_tooltip(TooltipTarget::HeaderScopeReadout, scope_readout_rect);
-  draw_text_gdi(surface.dc, impl_->f_mono_small, scope_ink, scope_readout_rect, scope_line,
-                DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-
-  // Live state pill (center).
-  const RectF state_pill = srect(248.0f, 19.0f, 264.0f, 36.0f);
-  emit_tooltip(TooltipTarget::HeaderStatePill, state_pill);
-  draw_rounded_rect(surface, state_pill, sx(18.0f), state_bg, state_border, sx(1.0f));
-  draw_led_dot(surface, state_pill.x + sx(18.0f), state_pill.y + state_pill.h * 0.5f, sx(4.2f),
-               state_accent, true);
-  draw_text_gdi(surface.dc, impl_->f_label_bold, kInkPrimary,
-                {state_pill.x + sx(30.0f), state_pill.y, state_pill.w - sx(40.0f), state_pill.h},
-                state_label, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
-
-  // Tactile MUTE / UNMUTE button.
-  const RectF mute_btn = srect(524.0f, 18.0f, 140.0f, 38.0f);
-  emit_hit(ControlId::MuteToggleBtn, mute_btn);
-  const Color mute_fill =
-      vm.muted ? (is_hot(ControlId::MuteToggleBtn) ? rgb(0x4A, 0x1A, 0x1E) : rgb(0x39, 0x15, 0x18))
-               : fill_for(ControlId::MuteToggleBtn, rgb(0x22, 0x22, 0x20));
-  const Color mute_border =
-      vm.muted ? (is_hot(ControlId::MuteToggleBtn) ? rgb(0xFF, 0x6B, 0x70) : kAccentMuted)
-               : border_for(ControlId::MuteToggleBtn, rgb(0x3B, 0x3B, 0x37));
-  draw_rounded_rect(surface, mute_btn, sx(5.0f), mute_fill, mute_border, sx(1.0f));
-  draw_led_dot(surface, mute_btn.x + sx(18.0f), mute_btn.y + mute_btn.h * 0.5f, sx(4.0f),
-               vm.muted ? kAccentMuted : kInkSecondary, vm.muted);
-  draw_text_gdi(surface.dc, impl_->f_label_bold, kInkPrimary,
-                {mute_btn.x + sx(28.0f), mute_btn.y, mute_btn.w - sx(36.0f), mute_btn.h},
-                vm.muted ? L"UNMUTE" : L"MUTE MIC", DT_CENTER | DT_VCENTER);
-
-  // Subtle header divider.
-  draw_hline(surface, sx(16.0f), sx(664.0f), sx(72.0f), kBorderSubtle);
 
   // --------------------------------------------------------------------------
-  // 2. OSCILLOSCOPE & DUAL-THRESHOLD STAGE (y = 82..282)
+  // DYNAMIC TELEMETRY BAND (y = 88..223 — redrawn cleanly at 30 fps)
   // --------------------------------------------------------------------------
-  const RectF scope_card = srect(16.0f, 82.0f, 648.0f, 200.0f);
-  draw_rounded_rect(surface, scope_card, sx(6.0f), kCardBg, kBorderHairline, sx(1.0f));
-
-  draw_text_gdi(surface.dc, impl_->f_section, kInkSecondary, srect(28.0f, 89.0f, 220.0f, 18.0f),
-                L"INPUT MONITOR & GATE", DT_LEFT | DT_VCENTER);
-
-  // Top-right live telemetry badges.
   if (vm.click_rejected) {
     const RectF click_pill = srect(274.0f, 89.0f, 108.0f, 18.0f);
-    emit_tooltip(TooltipTarget::ClickFilteredBadge, click_pill);
     draw_rounded_rect(surface, click_pill, sx(3.0f), rgb(0x2E, 0x22, 0x0B), kAccentAmber, sx(1.0f));
     draw_text_gdi(surface.dc, impl_->f_mono_tiny, kAccentAmber, click_pill, L"CLICK FILTERED",
                   DT_CENTER | DT_VCENTER);
   }
 
-  // VOICE % badge.
   {
     const int voice_pct =
         static_cast<int>(std::lround(std::clamp(vm.voice_confidence, 0.0f, 1.0f) * 100.0f));
     const bool voice_hot = voice_pct >= 55 && !vm.muted;
     const RectF voice_pill = srect(388.0f, 89.0f, 84.0f, 18.0f);
-    emit_tooltip(TooltipTarget::VoiceConfidenceBadge, voice_pill);
     draw_rounded_rect(surface, voice_pill, sx(3.0f),
                       voice_hot ? rgb(0x13, 0x26, 0x1B) : kRecessedBg,
                       voice_hot ? rgb(0x24, 0x6A, 0x41) : kBorderSubtle, sx(1.0f));
@@ -979,10 +1655,8 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                   voice_pill, vbuf, DT_CENTER | DT_VCENTER);
   }
 
-  // NOISE floor badge.
   {
     const RectF noise_pill = srect(478.0f, 89.0f, 96.0f, 18.0f);
-    emit_tooltip(TooltipTarget::NoiseFloorBadge, noise_pill);
     draw_rounded_rect(surface, noise_pill, sx(3.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
     wchar_t nbuf[32]{};
     std::swprintf(nbuf, 32, L"NOISE %.0f dB", std::clamp(vm.noise_floor_db, -96.0f, 0.0f));
@@ -990,44 +1664,13 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                   DT_CENTER | DT_VCENTER);
   }
 
-  // Current live dBFS readout.
   {
     const Color db_color = vm.muted ? kAccentMuted
                            : vm.transmitting
                                ? kAccentTx
                                : (vm.voice_confidence >= 0.55f ? kAccentLive : kInkPrimary);
     const RectF db_rect = srect(578.0f, 88.0f, 74.0f, 20.0f);
-    emit_tooltip(TooltipTarget::CurrentDbReadout, db_rect);
     draw_text_gdi(surface.dc, impl_->f_mono_bold, db_color, db_rect, format_db(vm.current_db, 1),
-                  DT_RIGHT | DT_VCENTER);
-  }
-
-  // Recessed oscilloscope display.
-  const RectF scope_box = srect(28.0f, 112.0f, 624.0f, 92.0f);
-  emit_tooltip(TooltipTarget::OscilloscopePlot, scope_box);
-  draw_rounded_rect(surface, scope_box, sx(4.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
-
-  const RectF plot = srect(60.0f, 117.0f, 586.0f, 82.0f);
-  auto db_to_plot_y = [&plot](float db) -> float {
-    const float norm = clamp01((db - (-60.0f)) / 60.0f);
-    return plot.y + plot.h - norm * plot.h;
-  };
-
-  // Subtle vertical time gridlines.
-  for (int i = 1; i <= 5; ++i) {
-    const float gx = plot.x + plot.w * (static_cast<float>(i) / 6.0f);
-    draw_vline(surface, gx, plot.y, plot.y + plot.h, rgb(0x16, 0x16, 0x14));
-  }
-
-  // Horizontal dB gridlines (-12, -24, -36, -48 dB) and scale labels.
-  constexpr std::array<int, 4> kGridDbs = {-12, -24, -36, -48};
-  for (int db_val : kGridDbs) {
-    const float gy = db_to_plot_y(static_cast<float>(db_val));
-    draw_hline(surface, plot.x, plot.x + plot.w, gy, rgb(0x1C, 0x1C, 0x1A));
-    wchar_t gbuf[12]{};
-    std::swprintf(gbuf, 12, L"%d", db_val);
-    draw_text_gdi(surface.dc, impl_->f_mono_tiny, kInkDim,
-                  {scope_box.x + sx(4.0f), gy - sx(6.0f), sx(24.0f), sx(12.0f)}, gbuf,
                   DT_RIGHT | DT_VCENTER);
   }
 
@@ -1065,53 +1708,39 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     sample_y[i] = db_to_plot_y(db);
   }
 
-  // Vertical tinted fill under the trace.
   const int plot_x0 = std::max(0, static_cast<int>(std::ceil(plot.x)));
   const int plot_x1 = std::min(surface.width, static_cast<int>(std::floor(plot.x + plot.w)));
   const int plot_y1 = std::min(surface.height, static_cast<int>(std::floor(plot.y + plot.h)));
+  const float inv_plot_w = (plot.w > 1e-4f) ? (1.0f / plot.w) : 0.0f;
+  const float inv_plot_h = 1.0f / std::max(1.0f, plot.h);
   for (int px = plot_x0; px < plot_x1; ++px) {
     const float fx = static_cast<float>(px) + 0.5f;
-    const float t_idx = clamp01((fx - plot.x) / plot.w) * static_cast<float>(kN - 1);
+    const float t_idx = clamp01((fx - plot.x) * inv_plot_w) * static_cast<float>(kN - 1);
     const size_t i0 = static_cast<size_t>(t_idx);
     const size_t i1 = std::min(i0 + 1, kN - 1);
     const float frac = t_idx - static_cast<float>(i0);
     const float wy = sample_y[i0] + (sample_y[i1] - sample_y[i0]) * frac;
     const int wy_i = std::max(static_cast<int>(std::ceil(plot.y)), static_cast<int>(std::ceil(wy)));
     for (int py = wy_i; py < plot_y1; ++py) {
-      const float depth = 1.0f - clamp01((static_cast<float>(py) - wy) / std::max(1.0f, plot.h));
+      const float depth = 1.0f - clamp01((static_cast<float>(py) - wy) * inv_plot_h);
       blend_pixel_opaque(
           surface.pixels[static_cast<size_t>(py) * static_cast<size_t>(surface.width) + px],
           fill_col, depth * 0.85f);
     }
   }
 
-  // Crisp anti-aliased trace polyline.
   const float half_thick = std::max(0.75f, 0.85f * dpi);
   for (size_t i = 0; i + 1 < kN; ++i) {
     draw_segment_aa(surface, sample_x[i], sample_y[i], sample_x[i + 1], sample_y[i + 1], half_thick,
                     trace_col, plot);
   }
 
-  // Right-edge tiny threshold ticks inside scope.
   draw_rect_solid(surface, plot.x + plot.w - sx(4.0f), close_y - sx(2.0f), sx(4.0f), sx(4.0f),
                   kAccentLive);
   draw_rect_solid(surface, plot.x + plot.w - sx(4.0f), open_y - sx(2.0f), sx(4.0f), sx(4.0f),
                   kAccentTx);
 
-  // Dual-Threshold Level Meter + Aligned Open/Close Sliders (x = 28..490).
-  const float track_x = sx(80.0f);
-  const float track_w = sx(338.0f);
-  auto db_to_meter_x = [track_x, track_w](float db) -> float {
-    const float norm = clamp01((db - (-60.0f)) / 60.0f);
-    return track_x + norm * track_w;
-  };
-
-  // Live horizontal peak meter strip (y = 210..223).
-  emit_tooltip(TooltipTarget::LevelMeterStrip, srect(28.0f, 210.0f, 462.0f, 13.0f));
-  draw_text_gdi(surface.dc, impl_->f_mono_tiny, kInkDim, srect(28.0f, 210.0f, 48.0f, 12.0f),
-                L"LEVEL", DT_LEFT | DT_VCENTER);
-  const RectF meter_rect = {track_x, sx(211.0f), track_w, sx(10.0f)};
-  draw_rounded_rect(surface, meter_rect, sx(3.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
+  // Live horizontal peak meter fill & PK readout.
   {
     const float fill_x = db_to_meter_x(vm.current_db);
     const float fill_w = std::max(0.0f, fill_x - (meter_rect.x + sx(1.0f)));
@@ -1126,13 +1755,11 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                          std::min(fill_w, meter_rect.w - sx(2.0f)), meter_rect.h - sx(2.0f)},
                         sx(2.0f), bar_col, rgb(0, 0, 0, 0), 0.0f);
     }
-    // Peak hold hairline.
     if (vm.peak_db > -59.5f) {
       const float pk_x = db_to_meter_x(vm.peak_db);
       draw_rect_solid(surface, pk_x - sx(1.0f), meter_rect.y + sx(1.0f), sx(2.0f),
                       meter_rect.h - sx(2.0f), kInkPrimary);
     }
-    // Threshold alignment markers on the live meter.
     draw_rect_solid(surface, db_to_meter_x(vm.config.close_threshold_db) - sx(0.75f), meter_rect.y,
                     sx(1.5f), meter_rect.h, kAccentLive);
     draw_rect_solid(surface, db_to_meter_x(vm.config.open_threshold_db) - sx(0.75f), meter_rect.y,
@@ -1145,445 +1772,23 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                   pkbuf, DT_RIGHT | DT_VCENTER);
   }
 
-  // Helper to draw aligned threshold slider row.
-  auto draw_threshold_slider = [&](ControlId id, RectF row_rect, const wchar_t* label, float db_val,
-                                   Color accent) {
-    emit_hit(id, row_rect);
-    const bool hot = is_hot(id);
-    if (hot) {
-      draw_rounded_rect(surface, row_rect, sx(4.0f), rgb(0x1C, 0x1C, 0x1A), kBorderSubtle,
-                        sx(1.0f));
+  // Restore 0xFF alpha only across the dynamic band (GDI DrawTextW zeroes alpha byte).
+  if (dyn_y1 > dyn_y0) {
+    const size_t start_px = static_cast<size_t>(dyn_y0) * static_cast<size_t>(surface.width);
+    const size_t end_px = static_cast<size_t>(dyn_y1) * static_cast<size_t>(surface.width);
+    for (size_t i = start_px; i < end_px; ++i) {
+      surface.pixels[i] |= 0xFF000000u;
     }
-    draw_text_gdi(surface.dc, impl_->f_micro, accent,
-                  {row_rect.x + sx(2.0f), row_rect.y, sx(46.0f), row_rect.h}, label,
-                  DT_LEFT | DT_VCENTER);
-
-    const float cy = row_rect.y + row_rect.h * 0.5f;
-    const RectF track = {track_x, cy - sx(2.5f), track_w, sx(5.0f)};
-    draw_rounded_rect(surface, track, sx(2.5f), kTrackTrough, rgb(0, 0, 0, 0), 0.0f);
-
-    const float thumb_x = db_to_meter_x(db_val);
-    const float fill_w = std::max(0.0f, thumb_x - track.x);
-    if (fill_w > 0.5f) {
-      draw_rounded_rect(surface, {track.x, track.y, fill_w, track.h}, sx(2.5f),
-                        lerp_color(kTrackTrough, accent, 0.65f), rgb(0, 0, 0, 0), 0.0f);
-    }
-
-    // Machined hardware thumb.
-    const float thumb_w = sx(10.0f);
-    const float thumb_h = sx(14.0f);
-    const RectF thumb = {thumb_x - thumb_w * 0.5f, cy - thumb_h * 0.5f, thumb_w, thumb_h};
-    draw_rounded_rect(surface, thumb, sx(3.0f), hot ? kInkPrimary : accent,
-                      hot ? accent : kInkPrimary, sx(1.0f));
-
-    draw_text_gdi(surface.dc, impl_->f_mono_small, kInkPrimary,
-                  {track_x + track_w + sx(6.0f), row_rect.y, sx(66.0f), row_rect.h},
-                  format_db(db_val, 1), DT_RIGHT | DT_VCENTER);
-  };
-
-  draw_threshold_slider(ControlId::OpenThresholdSlider, srect(28.0f, 225.0f, 462.0f, 22.0f),
-                        L"OPEN", vm.config.open_threshold_db, kAccentTx);
-  draw_threshold_slider(ControlId::CloseThresholdSlider, srect(28.0f, 250.0f, 462.0f, 22.0f),
-                        L"CLOSE", vm.config.close_threshold_db, kAccentLive);
-
-  // AUTO-CALIBRATE (3s) tactile hardware button.
-  const RectF cal_btn = srect(502.0f, 213.0f, 150.0f, 59.0f);
-  emit_hit(ControlId::AutoCalibrateBtn, cal_btn);
-  {
-    const bool hot = is_hot(ControlId::AutoCalibrateBtn);
-    const Color cal_bg = vm.calibrating ? rgb(0x28, 0x1E, 0x0D)
-                                        : (hot ? rgb(0x26, 0x20, 0x15) : rgb(0x1B, 0x18, 0x12));
-    const Color cal_border =
-        vm.calibrating ? kAccentAmber : (hot ? kAccentAmber : rgb(0x4E, 0x3B, 0x1A));
-    draw_rounded_rect(surface, cal_btn, sx(5.0f), cal_bg, cal_border, sx(1.0f));
-
-    if (vm.calibrating) {
-      const float prog = clamp01(vm.calibration_progress);
-      const RectF prog_bar = {cal_btn.x + sx(8.0f), cal_btn.y + cal_btn.h - sx(10.0f),
-                              cal_btn.w - sx(16.0f), sx(4.0f)};
-      draw_rounded_rect(surface, prog_bar, sx(2.0f), kTrackTrough, rgb(0, 0, 0, 0), 0.0f);
-      if (prog > 0.01f) {
-        draw_rounded_rect(surface, {prog_bar.x, prog_bar.y, prog_bar.w * prog, prog_bar.h},
-                          sx(2.0f), kAccentAmber, rgb(0, 0, 0, 0), 0.0f);
-      }
-      draw_text_gdi(surface.dc, impl_->f_label_bold, kAccentAmber,
-                    {cal_btn.x, cal_btn.y + sx(7.0f), cal_btn.w, sx(18.0f)}, L"CALIBRATING...",
-                    DT_CENTER | DT_VCENTER);
-      wchar_t pbuf[16]{};
-      std::swprintf(pbuf, 16, L"%d%%", static_cast<int>(std::lround(prog * 100.0f)));
-      draw_text_gdi(surface.dc, impl_->f_mono_small, kInkPrimary,
-                    {cal_btn.x, cal_btn.y + sx(25.0f), cal_btn.w, sx(18.0f)}, pbuf,
-                    DT_CENTER | DT_VCENTER);
-    } else {
-      draw_text_gdi(surface.dc, impl_->f_label_bold, kInkPrimary,
-                    {cal_btn.x, cal_btn.y + sx(10.0f), cal_btn.w, sx(20.0f)}, L"AUTO-CALIBRATE",
-                    DT_CENTER | DT_VCENTER);
-      draw_text_gdi(surface.dc, impl_->f_mono_tiny, rgb(0xD4, 0x9B, 0x3A),
-                    {cal_btn.x, cal_btn.y + sx(32.0f), cal_btn.w, sx(16.0f)}, L"3s NOISE FLOOR",
-                    DT_CENTER | DT_VCENTER);
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // 3. VOICE DETECTION & AUDIO INPUT CARD (y = 292..436)
-  // --------------------------------------------------------------------------
-  const RectF voice_card = srect(16.0f, 292.0f, 648.0f, 144.0f);
-  draw_rounded_rect(surface, voice_card, sx(6.0f), kCardBg, kBorderHairline, sx(1.0f));
-  draw_text_gdi(surface.dc, impl_->f_section, kInkSecondary, srect(28.0f, 299.0f, 300.0f, 16.0f),
-                L"VOICE DETECTION & AUDIO INPUT", DT_LEFT | DT_VCENTER);
-
-  // VadModeToggle
-  const RectF vad_btn = srect(28.0f, 321.0f, 198.0f, 48.0f);
-  emit_hit(ControlId::VadModeToggle, vad_btn);
-  {
-    const bool smart = (vm.config.vad_mode == VadMode::SmartVoice);
-    draw_rounded_rect(
-        surface, vad_btn, sx(4.0f), fill_for(ControlId::VadModeToggle),
-        border_for(ControlId::VadModeToggle, smart ? rgb(0x23, 0x5A, 0x3A) : kBorderHairline),
-        sx(1.0f));
-    draw_text_gdi(surface.dc, impl_->f_micro, kInkSecondary,
-                  {vad_btn.x + sx(10.0f), vad_btn.y + sx(5.0f), vad_btn.w - sx(20.0f), sx(14.0f)},
-                  L"VAD ENGINE", DT_LEFT | DT_VCENTER);
-    draw_led_dot(surface, vad_btn.x + sx(16.0f), vad_btn.y + sx(32.0f), sx(3.8f),
-                 smart ? kAccentLive : kAccentAmber, smart);
-    draw_text_gdi(surface.dc, impl_->f_label_bold, kInkPrimary,
-                  {vad_btn.x + sx(26.0f), vad_btn.y + sx(21.0f), vad_btn.w - sx(34.0f), sx(22.0f)},
-                  smart ? L"SMART VOICE VAD" : L"RAW dB GATE", DT_LEFT | DT_VCENTER);
-  }
-
-  // Helper for two-line slider cards (HoldMsSlider, ClickFilterSlider).
-  auto draw_card_slider = [&](ControlId id, RectF rect, const wchar_t* title,
-                              const std::wstring& value_text, float norm, Color accent) {
-    emit_hit(id, rect);
-    const bool hot = is_hot(id);
-    draw_rounded_rect(surface, rect, sx(4.0f), fill_for(id), border_for(id), sx(1.0f));
-    draw_text_gdi(surface.dc, impl_->f_micro, kInkSecondary,
-                  {rect.x + sx(10.0f), rect.y + sx(6.0f), rect.w * 0.56f, sx(16.0f)}, title,
-                  DT_LEFT | DT_VCENTER);
-    draw_text_gdi(
-        surface.dc, impl_->f_mono_small, kInkPrimary,
-        {rect.x + rect.w * 0.50f, rect.y + sx(6.0f), rect.w * 0.50f - sx(10.0f), sx(16.0f)},
-        value_text, DT_RIGHT | DT_VCENTER);
-
-    const float tx = rect.x + sx(12.0f);
-    const float tw = rect.w - sx(24.0f);
-    const float ty = rect.y + sx(33.0f);
-    draw_rounded_rect(surface, {tx, ty - sx(2.5f), tw, sx(5.0f)}, sx(2.5f), kTrackTrough,
-                      rgb(0, 0, 0, 0), 0.0f);
-    const float clamped_n = clamp01(norm);
-    const float thumb_x = tx + clamped_n * tw;
-    if (thumb_x - tx > 0.5f) {
-      draw_rounded_rect(surface, {tx, ty - sx(2.5f), thumb_x - tx, sx(5.0f)}, sx(2.5f),
-                        lerp_color(kTrackTrough, accent, 0.72f), rgb(0, 0, 0, 0), 0.0f);
-    }
-    draw_circle_aa(surface, thumb_x, ty, sx(hot ? 6.0f : 5.2f), hot ? kInkPrimary : accent);
-    draw_circle_aa(surface, thumb_x, ty, sx(2.0f), kCardBg);
-  };
-
-  {
-    wchar_t hbuf[24]{};
-    std::swprintf(hbuf, 24, L"%d ms", vm.config.hold_ms);
-    const float norm = (static_cast<float>(vm.config.hold_ms) - 50.0f) / (1500.0f - 50.0f);
-    draw_card_slider(ControlId::HoldMsSlider, srect(238.0f, 321.0f, 201.0f, 48.0f), L"HOLD TAIL",
-                     hbuf, norm, kAccentTx);
-  }
-  {
-    wchar_t cbuf[24]{};
-    if (vm.config.attack_confirm_ms <= 0) {
-      std::swprintf(cbuf, 24, L"0 ms (OFF)");
-    } else {
-      std::swprintf(cbuf, 24, L"%d ms", vm.config.attack_confirm_ms);
-    }
-    const float norm = static_cast<float>(vm.config.attack_confirm_ms) / 60.0f;
-    draw_card_slider(ControlId::ClickFilterSlider, srect(451.0f, 321.0f, 201.0f, 48.0f),
-                     L"CLICK FILTER", cbuf, norm, kAccentAmber);
-  }
-
-  // Row 2: DeviceCycleBtn & ChannelCycleBtn.
-  const RectF dev_btn = srect(28.0f, 379.0f, 412.0f, 45.0f);
-  emit_hit(ControlId::DeviceCycleBtn, dev_btn);
-  {
-    draw_rounded_rect(surface, dev_btn, sx(4.0f), fill_for(ControlId::DeviceCycleBtn),
-                      border_for(ControlId::DeviceCycleBtn), sx(1.0f));
-    draw_led_dot(surface, dev_btn.x + sx(14.0f), dev_btn.y + sx(12.0f), sx(3.0f),
-                 vm.device_connected ? kAccentLive : kAccentMuted, vm.device_connected);
-    draw_text_gdi(surface.dc, impl_->f_micro, kInkSecondary,
-                  {dev_btn.x + sx(22.0f), dev_btn.y + sx(5.0f), sx(180.0f), sx(14.0f)},
-                  L"INPUT MICROPHONE", DT_LEFT | DT_VCENTER);
-    draw_text_gdi(surface.dc, impl_->f_mono_tiny, kInkDim,
-                  {dev_btn.x + dev_btn.w - sx(100.0f), dev_btn.y + sx(5.0f), sx(90.0f), sx(14.0f)},
-                  L"CYCLE [CLICK]", DT_RIGHT | DT_VCENTER);
-    const std::wstring dev_name =
-        vm.active_device_name.empty() ? L"System Default Microphone" : vm.active_device_name;
-    draw_text_gdi(surface.dc, impl_->f_mono, kInkPrimary,
-                  {dev_btn.x + sx(10.0f), dev_btn.y + sx(21.0f), dev_btn.w - sx(20.0f), sx(20.0f)},
-                  dev_name, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-  }
-
-  const RectF ch_btn = srect(452.0f, 379.0f, 200.0f, 45.0f);
-  emit_hit(ControlId::ChannelCycleBtn, ch_btn);
-  {
-    draw_rounded_rect(surface, ch_btn, sx(4.0f), fill_for(ControlId::ChannelCycleBtn),
-                      border_for(ControlId::ChannelCycleBtn), sx(1.0f));
-    draw_text_gdi(surface.dc, impl_->f_micro, kInkSecondary,
-                  {ch_btn.x + sx(10.0f), ch_btn.y + sx(5.0f), ch_btn.w - sx(20.0f), sx(14.0f)},
-                  L"INPUT CHANNEL", DT_LEFT | DT_VCENTER);
-    draw_text_gdi(surface.dc, impl_->f_mono_bold, kInkPrimary,
-                  {ch_btn.x + sx(10.0f), ch_btn.y + sx(21.0f), ch_btn.w - sx(20.0f), sx(20.0f)},
-                  format_channel_mode(vm.config.channel_mode),
-                  DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-  }
-
-  // --------------------------------------------------------------------------
-  // 4. KEYBINDS & TARGET GAMES CARD (y = 446..626)
-  // --------------------------------------------------------------------------
-  const RectF keys_card = srect(16.0f, 446.0f, 648.0f, 180.0f);
-  draw_rounded_rect(surface, keys_card, sx(6.0f), kCardBg, kBorderHairline, sx(1.0f));
-  draw_text_gdi(surface.dc, impl_->f_section, kInkSecondary, srect(28.0f, 453.0f, 300.0f, 16.0f),
-                L"KEYBINDS & TARGET GAMES", DT_LEFT | DT_VCENTER);
-
-  // Helper for keybind button with machined keycap badge.
-  auto draw_keybind_btn = [&](ControlId id, RectF rect, const wchar_t* prefix, uint32_t vk,
-                              bool capturing, Color cap_accent) {
-    emit_hit(id, rect);
-    const Color bg = capturing ? rgb(0x2C, 0x19, 0x0E) : fill_for(id);
-    const Color bd = capturing ? cap_accent : border_for(id);
-    draw_rounded_rect(surface, rect, sx(4.0f), bg, bd, sx(1.0f));
-    draw_text_gdi(surface.dc, impl_->f_micro, kInkSecondary,
-                  {rect.x + sx(10.0f), rect.y, sx(68.0f), rect.h}, prefix, DT_LEFT | DT_VCENTER);
-    const RectF cap = {rect.x + sx(82.0f), rect.y + sx(7.0f), rect.w - sx(92.0f),
-                       rect.h - sx(14.0f)};
-    draw_rounded_rect(surface, cap, sx(3.0f), kRecessedBg, capturing ? cap_accent : kBorderHairline,
-                      sx(1.0f));
-    draw_text_gdi(surface.dc, impl_->f_mono_bold, capturing ? cap_accent : kInkPrimary, cap,
-                  capturing ? L"PRESS KEY..." : format_vk_label(vk),
-                  DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
-  };
-
-  auto draw_action_btn = [&](ControlId id, RectF rect, const std::wstring& label, bool active,
-                             Color active_accent = kAccentTx) {
-    emit_hit(id, rect);
-    const Color bg = active ? lerp_color(kControlBg, active_accent, 0.16f) : fill_for(id);
-    const Color bd = active ? active_accent : border_for(id);
-    draw_rounded_rect(surface, rect, sx(4.0f), bg, bd, sx(1.0f));
-    draw_text_gdi(surface.dc, impl_->f_label_bold, active ? active_accent : kInkPrimary, rect,
-                  label, DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS);
-  };
-
-  auto draw_toggle_btn = [&](ControlId id, RectF rect, const wchar_t* label, bool on,
-                             Color on_color = kAccentLive) {
-    emit_hit(id, rect);
-    const Color bd =
-        border_for(id, on ? lerp_color(kBorderHairline, on_color, 0.45f) : kBorderHairline);
-    draw_rounded_rect(surface, rect, sx(4.0f), fill_for(id), bd, sx(1.0f));
-    draw_led_dot(surface, rect.x + sx(14.0f), rect.y + rect.h * 0.5f, sx(3.5f),
-                 on ? on_color : kInkDim, on);
-    draw_text_gdi(surface.dc, impl_->f_label_bold, on ? kInkPrimary : kInkSecondary,
-                  {rect.x + sx(24.0f), rect.y, rect.w - sx(30.0f), rect.h}, label,
-                  DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-  };
-
-  // Row 1: PTT Key, USE F13, BIND IN GAME (3s).
-  draw_keybind_btn(ControlId::PttKeyBindBtn, srect(28.0f, 475.0f, 260.0f, 40.0f), L"PTT KEY",
-                   vm.config.ptt_vk, vm.capturing_ptt_key, kAccentTx);
-  {
-    const RectF f13_rect = srect(298.0f, 475.0f, 130.0f, 40.0f);
-    const bool is_f13 = (vm.config.ptt_vk == VK_F13);
-    emit_hit(ControlId::PttF13Btn, f13_rect);
-    draw_rounded_rect(
-        surface, f13_rect, sx(4.0f),
-        fill_for(ControlId::PttF13Btn, is_f13 ? rgb(0x21, 0x21, 0x1F) : kControlBg),
-        border_for(ControlId::PttF13Btn, is_f13 ? rgb(0x4A, 0x4A, 0x45) : kBorderHairline),
-        sx(1.0f));
-    if (is_f13) {
-      draw_led_dot(surface, f13_rect.x + sx(18.0f), f13_rect.y + f13_rect.h * 0.5f, sx(3.2f),
-                   kAccentLive, false);
-      draw_text_gdi(surface.dc, impl_->f_label_bold, kInkPrimary,
-                    {f13_rect.x + sx(24.0f), f13_rect.y, f13_rect.w - sx(32.0f), f13_rect.h},
-                    L"USE F13", DT_CENTER | DT_VCENTER);
-    } else {
-      draw_text_gdi(surface.dc, impl_->f_label_bold, kInkPrimary, f13_rect, L"USE F13",
-                    DT_CENTER | DT_VCENTER);
-    }
-  }
-  {
-    std::wstring bind_lbl = L"BIND IN GAME (3s)";
-    if (vm.bind_countdown_sec > 0) {
-      bind_lbl = L"SENDING IN " + std::to_wstring(vm.bind_countdown_sec) + L"s...";
-    }
-    draw_action_btn(ControlId::BindInGameBtn, srect(438.0f, 475.0f, 214.0f, 40.0f), bind_lbl,
-                    vm.bind_countdown_sec > 0, kAccentAmber);
-  }
-
-  // Row 2: MUTE Key, SAME AS PTT, SWALLOW KEY, CHAT GUARD.
-  draw_keybind_btn(ControlId::MuteKeyBindBtn, srect(28.0f, 523.0f, 186.0f, 40.0f), L"MUTE KEY",
-                   vm.config.mute_vk, vm.capturing_mute_key, kAccentMuted);
-  draw_action_btn(ControlId::SameAsPttBtn, srect(224.0f, 523.0f, 134.0f, 40.0f), L"SAME AS PTT",
-                  vm.config.mute_vk != 0 && vm.config.mute_vk == vm.config.ptt_vk, kAccentLive);
-  draw_toggle_btn(ControlId::SwallowKeyToggle, srect(368.0f, 523.0f, 137.0f, 40.0f), L"SWALLOW KEY",
-                  vm.config.swallow_mute_key);
-  draw_toggle_btn(ControlId::ChatGuardToggle, srect(515.0f, 523.0f, 137.0f, 40.0f), L"CHAT GUARD",
-                  vm.config.chat_guard_enter);
-
-  // Row 3: FOCUS SCOPE, + ADD GAME (3s), Target List Preview.
-  const RectF scope_btn = srect(28.0f, 571.0f, 166.0f, 43.0f);
-  emit_hit(ControlId::FocusScopeToggle, scope_btn);
-  {
-    const bool targeted = (vm.config.focus_scope == FocusScope::TargetGamesOnly);
-    draw_rounded_rect(surface, scope_btn, sx(4.0f), fill_for(ControlId::FocusScopeToggle),
-                      border_for(ControlId::FocusScopeToggle,
-                                 targeted ? rgb(0x23, 0x5A, 0x3A) : rgb(0x5C, 0x45, 0x1A)),
-                      sx(1.0f));
-    draw_text_gdi(
-        surface.dc, impl_->f_micro, kInkSecondary,
-        {scope_btn.x + sx(10.0f), scope_btn.y + sx(5.0f), scope_btn.w - sx(20.0f), sx(13.0f)},
-        L"FOCUS SCOPE", DT_LEFT | DT_VCENTER);
-    draw_led_dot(surface, scope_btn.x + sx(15.0f), scope_btn.y + sx(29.5f), sx(3.5f),
-                 targeted ? kAccentLive : kAccentAmber, true);
-    draw_text_gdi(
-        surface.dc, impl_->f_label_bold, kInkPrimary,
-        {scope_btn.x + sx(25.0f), scope_btn.y + sx(20.5f), scope_btn.w - sx(32.0f), sx(18.0f)},
-        targeted ? L"TARGET GAMES" : L"GLOBAL", DT_LEFT | DT_VCENTER);
-  }
-
-  {
-    std::wstring add_lbl = L"+ ADD GAME (3s)";
-    if (vm.add_game_countdown_sec > 0) {
-      add_lbl = L"CAPTURE IN " + std::to_wstring(vm.add_game_countdown_sec) + L"s...";
-    }
-    draw_action_btn(ControlId::AddFocusedGameBtn, srect(204.0f, 571.0f, 152.0f, 43.0f), add_lbl,
-                    vm.add_game_countdown_sec > 0, kAccentAmber);
-  }
-
-  // Recessed active targets preview strip (non-interactive, hoverable for tooltip).
-  const RectF target_box = srect(366.0f, 571.0f, 286.0f, 43.0f);
-  emit_tooltip(TooltipTarget::ActiveTargetsBox, target_box);
-  draw_rounded_rect(surface, target_box, sx(4.0f), kRecessedBg, kBorderSubtle, sx(1.0f));
-  {
-    wchar_t hdr[48]{};
-    if (vm.config.focus_scope == FocusScope::Global) {
-      std::swprintf(hdr, 48, L"ALL WINDOWS ACTIVE (%zu SAVED)", vm.config.target_games.size());
-    } else {
-      std::swprintf(hdr, 48, L"ACTIVE TARGETS (%zu)", vm.config.target_games.size());
-    }
-    draw_text_gdi(
-        surface.dc, impl_->f_mono_tiny, kInkSecondary,
-        {target_box.x + sx(10.0f), target_box.y + sx(5.0f), target_box.w - sx(20.0f), sx(14.0f)},
-        hdr, DT_LEFT | DT_VCENTER);
-
-    std::wstring joined;
-    for (size_t i = 0; i < vm.config.target_games.size(); ++i) {
-      if (i > 0) joined += L", ";
-      joined += vm.config.target_games[i];
-    }
-    if (joined.empty()) joined = L"(none configured)";
-    draw_text_gdi(
-        surface.dc, impl_->f_mono_small, rgb(0xBE, 0xBE, 0xB8),
-        {target_box.x + sx(10.0f), target_box.y + sx(20.0f), target_box.w - sx(20.0f), sx(18.0f)},
-        joined, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-  }
-
-  // --------------------------------------------------------------------------
-  // 5. AUDIO CUES, HUD & SYSTEM CARD (y = 636..734)
-  // --------------------------------------------------------------------------
-  const RectF sys_card = srect(16.0f, 636.0f, 648.0f, 98.0f);
-  draw_rounded_rect(surface, sys_card, sx(6.0f), kCardBg, kBorderHairline, sx(1.0f));
-  draw_text_gdi(surface.dc, impl_->f_section, kInkSecondary, srect(28.0f, 642.0f, 300.0f, 15.0f),
-                L"AUDIO CUES, HUD & SYSTEM", DT_LEFT | DT_VCENTER);
-
-  // Row 1: CueVolumeSlider, TestSoundBtn, PttClickCueToggle.
-  const RectF vol_rect = srect(28.0f, 660.0f, 344.0f, 30.0f);
-  emit_hit(ControlId::CueVolumeSlider, vol_rect);
-  {
-    const bool hot = is_hot(ControlId::CueVolumeSlider);
-    draw_rounded_rect(surface, vol_rect, sx(4.0f), fill_for(ControlId::CueVolumeSlider),
-                      border_for(ControlId::CueVolumeSlider), sx(1.0f));
-    draw_text_gdi(surface.dc, impl_->f_micro, kInkSecondary,
-                  {vol_rect.x + sx(10.0f), vol_rect.y, sx(56.0f), vol_rect.h}, L"CUE VOL",
-                  DT_LEFT | DT_VCENTER);
-
-    const float tx = vol_rect.x + sx(68.0f);
-    const float tw = vol_rect.w - sx(122.0f);  // leaves 54px on right for "100%"
-    const float cy = vol_rect.y + vol_rect.h * 0.5f;
-    draw_rounded_rect(surface, {tx, cy - sx(2.5f), tw, sx(5.0f)}, sx(2.5f), kTrackTrough,
-                      rgb(0, 0, 0, 0), 0.0f);
-    const float norm = clamp01(static_cast<float>(vm.config.cue_volume_pct) / 100.0f);
-    const float thumb_x = tx + norm * tw;
-    if (thumb_x - tx > 0.5f) {
-      draw_rounded_rect(surface, {tx, cy - sx(2.5f), thumb_x - tx, sx(5.0f)}, sx(2.5f),
-                        lerp_color(kTrackTrough, kInkPrimary, 0.72f), rgb(0, 0, 0, 0), 0.0f);
-    }
-    draw_circle_aa(surface, thumb_x, cy, sx(hot ? 5.8f : 5.0f), hot ? kAccentTx : kInkPrimary);
-    draw_circle_aa(surface, thumb_x, cy, sx(1.8f), kCardBg);
-
-    wchar_t vbuf[16]{};
-    std::swprintf(vbuf, 16, L"%d%%", std::clamp(vm.config.cue_volume_pct, 0, 100));
-    draw_text_gdi(surface.dc, impl_->f_mono_small, kInkPrimary,
-                  {vol_rect.x + vol_rect.w - sx(48.0f), vol_rect.y, sx(38.0f), vol_rect.h}, vbuf,
-                  DT_RIGHT | DT_VCENTER);
-  }
-
-  draw_action_btn(ControlId::TestSoundBtn, srect(382.0f, 660.0f, 126.0f, 30.0f), L"TEST CUE",
-                  false);
-  draw_toggle_btn(ControlId::PttClickCueToggle, srect(518.0f, 660.0f, 134.0f, 30.0f), L"PTT CLICK",
-                  vm.config.ptt_click_cue);
-
-  // Row 2: HudModeCycleBtn, HudCornerCycleBtn, CloseToTrayToggle, StartupToggle.
-  const RectF hud_mode_btn = srect(28.0f, 696.0f, 166.0f, 30.0f);
-  emit_hit(ControlId::HudModeCycleBtn, hud_mode_btn);
-  {
-    const Color dot_col = vm.config.hud_mode == HudMode::Off      ? kInkDim
-                          : vm.config.hud_mode == HudMode::Always ? kAccentLive
-                                                                  : kAccentMuted;
-    draw_rounded_rect(surface, hud_mode_btn, sx(4.0f), fill_for(ControlId::HudModeCycleBtn),
-                      border_for(ControlId::HudModeCycleBtn), sx(1.0f));
-    draw_led_dot(surface, hud_mode_btn.x + sx(14.0f), hud_mode_btn.y + hud_mode_btn.h * 0.5f,
-                 sx(3.5f), dot_col, vm.config.hud_mode != HudMode::Off);
-    draw_text_gdi(
-        surface.dc, impl_->f_label_bold, kInkPrimary,
-        {hud_mode_btn.x + sx(25.0f), hud_mode_btn.y, hud_mode_btn.w - sx(33.0f), hud_mode_btn.h},
-        format_hud_mode(vm.config.hud_mode), DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-  }
-
-  draw_action_btn(ControlId::HudCornerCycleBtn, srect(202.0f, 696.0f, 144.0f, 30.0f),
-                  format_hud_corner(vm.config.hud_corner), false);
-  draw_toggle_btn(ControlId::CloseToTrayToggle, srect(354.0f, 696.0f, 144.0f, 30.0f),
-                  L"CLOSE TO TRAY", vm.config.close_to_tray);
-  draw_toggle_btn(ControlId::StartupToggle, srect(506.0f, 696.0f, 146.0f, 30.0f), L"RUN AT STARTUP",
-                  vm.config.launch_at_startup);
-
-  // --------------------------------------------------------------------------
-  // 6. BOTTOM STATUS / TOAST STRIP (y = 738..758)
-  // --------------------------------------------------------------------------
-  if (!vm.status_toast.empty()) {
-    draw_led_dot(surface, sx(22.0f), sx(748.0f), sx(3.0f), kAccentAmber, true);
-    draw_text_gdi(surface.dc, impl_->f_mono_small, rgb(0xE8, 0xE8, 0xE2),
-                  srect(32.0f, 738.0f, 632.0f, 20.0f), vm.status_toast,
-                  DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-  } else {
-    const std::wstring footer_hint =
-        vm.config.close_to_tray
-            ? L"OPENMIC STUDIO  \u00B7  MINIMIZE [_] OR CLOSE [X] HIDES TO SYSTEM TRAY"
-            : L"OPENMIC STUDIO  \u00B7  MINIMIZE [_] HIDES TO TRAY  \u00B7  CLOSE [X] QUITS APP";
-    draw_text_gdi(surface.dc, impl_->f_mono_tiny, rgb(0x6E, 0x6E, 0x68),
-                  srect(18.0f, 738.0f, 646.0f, 20.0f), footer_hint,
-                  DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
   }
 
   // --------------------------------------------------------------------------
   // 7. FLOATING HARDWARE TOOLTIP POPOVER (Glyph-Ink Optical Centering + Fade)
   // --------------------------------------------------------------------------
-  const TooltipTarget active_tip = (vm.hovered_tooltip != TooltipTarget::None)
-                                       ? vm.hovered_tooltip
-                                       : control_to_tooltip(vm.hovered_control);
-  const float tip_alpha = clamp01(vm.tooltip_opacity);
-  if (active_tip != TooltipTarget::None && tip_alpha > 0.01f &&
-      vm.active_drag_control == ControlId::None && !vm.capturing_ptt_key &&
-      !vm.capturing_mute_key) {
+  if (drawing_tooltip) {
     const TooltipCopy copy = tooltip_copy_for(active_tip);
     RectF anchor{};
     bool found_anchor = false;
-    for (const auto& tr : local_tips) {
+    for (const auto& tr : impl_->cached_tooltip_regions) {
       if (tr.target == active_tip) {
         anchor = tr.bounds;
         found_anchor = true;
@@ -1848,16 +2053,18 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     }
   }
 
+  if (out_regions != nullptr) {
+    *out_regions = impl_->cached_hit_regions;
+  }
   if (out_tooltips != nullptr) {
-    *out_tooltips = std::move(local_tips);
+    *out_tooltips = impl_->cached_tooltip_regions;
   }
 
-  // CRITICAL 32-bit DIB ALPHA RULE: GDI DrawTextW zeroes the high alpha byte.
-  // Restore 0xFF across every pixel so Studio DIBs and exported PNGs are 100% opaque.
-  const size_t total_px = static_cast<size_t>(surface.width) * static_cast<size_t>(surface.height);
-  for (size_t i = 0; i < total_px; ++i) {
-    surface.pixels[i] |= 0xFF000000u;
-  }
+  impl_->last_surface_bitmap = surface.bitmap;
+  impl_->last_surface_pixels = surface.pixels;
+  impl_->last_surface_w = surface.width;
+  impl_->last_surface_h = surface.height;
+  impl_->last_surface_had_tooltip = drawing_tooltip;
 }
 
 // ============================================================================

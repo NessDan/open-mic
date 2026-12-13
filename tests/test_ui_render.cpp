@@ -570,5 +570,76 @@ void run_ui_render_tests() {
     renderer.release_caches();
     renderer.render_studio(test_surf, base_vm, 1.0f);
     TEST_ASSERT(std::memcmp(base_surf.pixels, test_surf.pixels, byte_count) == 0);
+
+    // 5. Verify cached partial-band rendering is pixel-for-pixel identical to uncached rendering,
+    // and that hover/tooltip/config changes cleanly invalidate the static chrome cache.
+    {
+      UiRenderer cached_renderer;
+      DibSurface cached_surf;
+      DibSurface ref_surf;
+      TEST_ASSERT(cached_surf.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight));
+      TEST_ASSERT(ref_surf.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight));
+
+      // Frame 1: warm static chrome cache.
+      UiViewModel vm1 = make_listening_vm();
+      vm1.click_rejected = false;
+      std::vector<UiHitRegion> cached_hits;
+      std::vector<UiTooltipRegion> cached_tips;
+      cached_renderer.render_studio(cached_surf, vm1, 1.0f, &cached_hits, &cached_tips);
+
+      // Frame 2 on the SAME surface: only dynamic scope telemetry changes -> partial-band blit.
+      UiViewModel vm2 = vm1;
+      vm2.current_db = -33.7f;
+      vm2.peak_db = -24.5f;
+      vm2.noise_floor_db = -58.2f;
+      vm2.voice_confidence = 0.67f;
+      vm2.click_rejected = true;
+      vm2.waveform_write_idx = 31;
+      for (size_t i = 0; i < SharedTelemetry::kWaveformSize; ++i) {
+        vm2.waveform_db[i] = -52.0f + 16.0f * std::sin(static_cast<float>(i) * 0.23f);
+      }
+      cached_renderer.render_studio(cached_surf, vm2, 1.0f, &cached_hits, &cached_tips);
+
+      UiRenderer fresh_renderer_2;
+      std::vector<UiHitRegion> ref_hits;
+      std::vector<UiTooltipRegion> ref_tips;
+      fresh_renderer_2.render_studio(ref_surf, vm2, 1.0f, &ref_hits, &ref_tips);
+      TEST_ASSERT_MSG(std::memcmp(cached_surf.pixels, ref_surf.pixels, byte_count) == 0,
+                      "Cached partial-band studio render must match fresh uncached render exactly");
+      TEST_ASSERT(cached_hits.size() == ref_hits.size());
+      TEST_ASSERT(cached_tips.size() == ref_tips.size());
+
+      // Frame 3: toggle hovered_control -> static chrome must rebuild cleanly.
+      UiViewModel vm3 = vm2;
+      vm3.hovered_control = ControlId::SwallowKeyToggle;
+      cached_renderer.render_studio(cached_surf, vm3, 1.0f);
+      UiRenderer fresh_renderer_3;
+      fresh_renderer_3.render_studio(ref_surf, vm3, 1.0f);
+      TEST_ASSERT_MSG(std::memcmp(cached_surf.pixels, ref_surf.pixels, byte_count) == 0,
+                      "Hover state change must invalidate static chrome cache cleanly");
+
+      // Frame 4: show tooltip then hide tooltip -> background under tooltip must be restored.
+      UiViewModel vm4 = vm3;
+      vm4.hovered_tooltip = TooltipTarget::SwallowKeyToggle;
+      vm4.tooltip_opacity = 1.0f;
+      cached_renderer.render_studio(cached_surf, vm4, 1.0f);
+      UiRenderer fresh_renderer_4;
+      fresh_renderer_4.render_studio(ref_surf, vm4, 1.0f);
+      TEST_ASSERT_MSG(std::memcmp(cached_surf.pixels, ref_surf.pixels, byte_count) == 0,
+                      "Tooltip overlay render on cached surface must match fresh render");
+
+      UiViewModel vm5 = vm2;
+      vm5.hovered_control = ControlId::None;
+      vm5.hovered_tooltip = TooltipTarget::None;
+      vm5.tooltip_opacity = 0.0f;
+      vm5.config.swallow_mute_key = !vm2.config.swallow_mute_key;
+      vm5.config.open_threshold_db = -30.0f;
+      cached_renderer.render_studio(cached_surf, vm5, 1.0f);
+      UiRenderer fresh_renderer_5;
+      fresh_renderer_5.render_studio(ref_surf, vm5, 1.0f);
+      TEST_ASSERT_MSG(
+          std::memcmp(cached_surf.pixels, ref_surf.pixels, byte_count) == 0,
+          "Hiding tooltip and changing config must invalidate and restore full frame cleanly");
+    }
   }
 }

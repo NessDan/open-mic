@@ -272,6 +272,53 @@ struct AppWindow::Impl {
   uint64_t tooltip_hover_since_ms = 0;
   uint64_t tooltip_last_shown_ms = 0;
 
+  struct FrameDigest {
+    bool valid = false;
+    uint32_t waveform_idx = 0;
+    int current_db_tenths = 0;
+    int peak_db_half = 0;
+    int noise_floor_int = 0;
+    int voice_pct = 0;
+    bool transmitting = false;
+    bool muted = false;
+    bool cough_muted = false;
+    bool chat_paused = false;
+    bool calibrating = false;
+    int cal_progress_milli = 0;
+    bool click_rejected = false;
+    bool device_connected = false;
+    int bind_countdown_sec = 0;
+    int add_game_countdown_sec = 0;
+    int tooltip_alpha_milli = 0;
+    ControlId hovered_control = ControlId::None;
+    ControlId active_drag_control = ControlId::None;
+    TooltipTarget hovered_tooltip = TooltipTarget::None;
+    bool capturing_ptt = false;
+    bool capturing_mute = false;
+    std::wstring status_toast;
+    std::wstring device_name;
+    std::wstring focused_exe;
+    AppConfig config{};
+    int dpi_milli = 0;
+
+    bool static_equals(const FrameDigest& o) const {
+      return valid == o.valid && transmitting == o.transmitting && muted == o.muted &&
+             cough_muted == o.cough_muted && chat_paused == o.chat_paused &&
+             calibrating == o.calibrating && cal_progress_milli == o.cal_progress_milli &&
+             click_rejected == o.click_rejected && device_connected == o.device_connected &&
+             bind_countdown_sec == o.bind_countdown_sec &&
+             add_game_countdown_sec == o.add_game_countdown_sec &&
+             tooltip_alpha_milli == o.tooltip_alpha_milli && hovered_control == o.hovered_control &&
+             active_drag_control == o.active_drag_control && hovered_tooltip == o.hovered_tooltip &&
+             capturing_ptt == o.capturing_ptt && capturing_mute == o.capturing_mute &&
+             status_toast == o.status_toast && device_name == o.device_name &&
+             focused_exe == o.focused_exe && config == o.config && dpi_milli == o.dpi_milli;
+    }
+
+    bool operator==(const FrameDigest&) const = default;
+  };
+  FrameDigest last_frame_digest{};
+
   HICON icon_listening = nullptr;
   HICON icon_tx = nullptr;
   HICON icon_muted = nullptr;
@@ -396,7 +443,7 @@ struct AppWindow::Impl {
     return false;
   }
 
-  void render_frame() {
+  void render_frame(bool force_full = true) {
     if (!visible || hwnd == nullptr) return;
 
     dpi_scale = query_dpi_scale(hwnd);
@@ -404,6 +451,8 @@ struct AppWindow::Impl {
         std::max(1, static_cast<int>(std::lround(UiRenderer::kLogicalWidth * dpi_scale)));
     const int phys_h =
         std::max(1, static_cast<int>(std::lround(UiRenderer::kLogicalHeight * dpi_scale)));
+    const bool surface_recreated =
+        !surface.valid() || surface.width != phys_w || surface.height != phys_h;
     if (!surface.create(phys_w, phys_h)) {
       return;
     }
@@ -439,7 +488,8 @@ struct AppWindow::Impl {
       vm.device_connected = telemetry->device_connected.load(std::memory_order_relaxed);
       vm.bind_countdown_sec = telemetry->bind_countdown_sec.load(std::memory_order_relaxed);
       vm.add_game_countdown_sec = telemetry->add_game_countdown_sec.load(std::memory_order_relaxed);
-      telemetry->copy_waveform(vm.waveform_db, vm.waveform_write_idx);
+      vm.waveform_write_idx = telemetry->waveform_write_idx.load(std::memory_order_acquire) %
+                              static_cast<uint32_t>(SharedTelemetry::kWaveformSize);
       vm.active_device_name = telemetry->get_active_device_name();
       vm.focused_exe_name = telemetry->get_focused_exe_name();
     }
@@ -462,8 +512,64 @@ struct AppWindow::Impl {
     }
     vm.tooltip_opacity = tip_opacity;
 
+    FrameDigest digest;
+    digest.valid = true;
+    digest.waveform_idx = vm.waveform_write_idx;
+    digest.current_db_tenths = static_cast<int>(std::lround(vm.current_db * 10.0f));
+    digest.peak_db_half = static_cast<int>(std::lround(vm.peak_db * 2.0f));
+    digest.noise_floor_int = static_cast<int>(std::lround(vm.noise_floor_db));
+    digest.voice_pct =
+        static_cast<int>(std::lround(std::clamp(vm.voice_confidence, 0.0f, 1.0f) * 100.0f));
+    digest.transmitting = vm.transmitting;
+    digest.muted = vm.muted;
+    digest.cough_muted = vm.cough_muted;
+    digest.chat_paused = vm.chat_paused;
+    digest.calibrating = vm.calibrating;
+    digest.cal_progress_milli =
+        vm.calibrating ? static_cast<int>(std::lround(clamp01(vm.calibration_progress) * 1000.0f))
+                       : 0;
+    digest.click_rejected = vm.click_rejected;
+    digest.device_connected = vm.device_connected;
+    digest.bind_countdown_sec = vm.bind_countdown_sec;
+    digest.add_game_countdown_sec = vm.add_game_countdown_sec;
+    digest.tooltip_alpha_milli = static_cast<int>(std::lround(tip_opacity * 1000.0f));
+    digest.hovered_control = hovered_control;
+    digest.active_drag_control = active_drag_control;
+    digest.hovered_tooltip = hovered_tooltip;
+    digest.capturing_ptt = vm.capturing_ptt_key;
+    digest.capturing_mute = vm.capturing_mute_key;
+    digest.status_toast = vm.status_toast;
+    digest.device_name = vm.active_device_name;
+    digest.focused_exe = vm.focused_exe_name;
+    digest.config = vm.config;
+    digest.dpi_milli = static_cast<int>(std::lround(dpi_scale * 1000.0f));
+
+    if (!force_full && !surface_recreated && last_frame_digest == digest) {
+      return;
+    }
+
+    if (telemetry != nullptr) {
+      telemetry->copy_waveform(vm.waveform_db, vm.waveform_write_idx);
+    }
+
+    const bool scope_only_dirty = !force_full && !surface_recreated && last_frame_digest.valid &&
+                                  last_frame_digest.static_equals(digest) &&
+                                  digest.tooltip_alpha_milli == 0 && !digest.calibrating;
+
+    last_frame_digest = std::move(digest);
+
     renderer.render_studio(surface, vm, dpi_scale, &hit_regions, &tooltip_regions);
-    InvalidateRect(hwnd, nullptr, FALSE);
+    if (scope_only_dirty) {
+      RECT dirty_rc{
+          0,
+          std::max(0, static_cast<int>(std::floor(84.0f * dpi_scale))),
+          surface.width,
+          std::min(surface.height, static_cast<int>(std::ceil(226.0f * dpi_scale))),
+      };
+      InvalidateRect(hwnd, &dirty_rc, FALSE);
+    } else {
+      InvalidateRect(hwnd, nullptr, FALSE);
+    }
   }
 
   void apply_slider_drag(ControlId id, float mx) {
@@ -754,6 +860,7 @@ struct AppWindow::Impl {
     surface.destroy();
     hit_regions.clear();
     tooltip_regions.clear();
+    last_frame_digest = {};
     renderer.release_caches();
     trim_working_set();
   }
@@ -770,7 +877,7 @@ struct AppWindow::Impl {
 
       case WM_TIMER:
         if (wparam == kTimerUiRefresh) {
-          render_frame();
+          render_frame(/*force_full=*/false);
           return 0;
         }
         break;
@@ -779,7 +886,13 @@ struct AppWindow::Impl {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
         if (visible && surface.valid()) {
-          BitBlt(hdc, 0, 0, surface.width, surface.height, surface.dc, 0, 0, SRCCOPY);
+          const int x = std::max(0, static_cast<int>(ps.rcPaint.left));
+          const int y = std::max(0, static_cast<int>(ps.rcPaint.top));
+          const int w = std::min(surface.width, static_cast<int>(ps.rcPaint.right)) - x;
+          const int h = std::min(surface.height, static_cast<int>(ps.rcPaint.bottom)) - y;
+          if (w > 0 && h > 0) {
+            BitBlt(hdc, x, y, w, h, surface.dc, x, y, SRCCOPY);
+          }
         } else {
           RECT rc{};
           GetClientRect(hwnd, &rc);

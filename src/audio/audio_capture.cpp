@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -159,12 +160,18 @@ SampleFormat detect_sample_format(const WAVEFORMATEX* wf) noexcept {
   return SampleFormat::Unsupported;
 }
 
+inline float sanitize_float_sample(float sample) noexcept {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &sample, sizeof(bits));
+  return ((bits & 0x7F800000u) != 0x7F800000u) ? sample : 0.0f;
+}
+
 inline float read_sample(const uint8_t* frame_ptr, uint32_t channel, SampleFormat fmt) noexcept {
   switch (fmt) {
     case SampleFormat::Float32: {
       float sample = 0.0f;
       std::memcpy(&sample, frame_ptr + static_cast<size_t>(channel) * 4u, sizeof(sample));
-      return std::isfinite(sample) ? sample : 0.0f;
+      return sanitize_float_sample(sample);
     }
     case SampleFormat::Pcm16: {
       int16_t raw = 0;
@@ -193,10 +200,64 @@ void convert_and_downmix(const uint8_t* data, uint32_t frame_count, uint32_t cha
                          uint32_t block_align, SampleFormat fmt, ChannelMode mode,
                          float* out_mono) noexcept {
   const uint32_t target_channel = (mode == ChannelMode::RightCh2) ? (channels > 1u ? 1u : 0u) : 0u;
+  const bool use_auto_max = (mode == ChannelMode::AutoMax && channels > 1u);
+
+  if (fmt == SampleFormat::Float32) {
+    if (!use_auto_max) {
+      const size_t ch_offset = static_cast<size_t>(target_channel) * 4u;
+      const size_t stride = static_cast<size_t>(block_align);
+      const uint8_t* src = data + ch_offset;
+      for (uint32_t f = 0; f < frame_count; ++f) {
+        float sample = 0.0f;
+        std::memcpy(&sample, src, sizeof(sample));
+        out_mono[f] = sanitize_float_sample(sample);
+        src += stride;
+      }
+      return;
+    }
+    if (channels == 2u && block_align == 8u) {
+      const uint8_t* src = data;
+      for (uint32_t f = 0; f < frame_count; ++f) {
+        float pair[2] = {0.0f, 0.0f};
+        std::memcpy(pair, src, sizeof(pair));
+        const float s0 = sanitize_float_sample(pair[0]);
+        const float s1 = sanitize_float_sample(pair[1]);
+        out_mono[f] = (std::fabs(s1) > std::fabs(s0)) ? s1 : s0;
+        src += 8u;
+      }
+      return;
+    }
+  } else if (fmt == SampleFormat::Pcm16) {
+    constexpr float kInv32768 = 1.0f / 32768.0f;
+    if (!use_auto_max) {
+      const size_t ch_offset = static_cast<size_t>(target_channel) * 2u;
+      const size_t stride = static_cast<size_t>(block_align);
+      const uint8_t* src = data + ch_offset;
+      for (uint32_t f = 0; f < frame_count; ++f) {
+        int16_t raw = 0;
+        std::memcpy(&raw, src, sizeof(raw));
+        out_mono[f] = static_cast<float>(raw) * kInv32768;
+        src += stride;
+      }
+      return;
+    }
+    if (channels == 2u && block_align == 4u) {
+      const uint8_t* src = data;
+      for (uint32_t f = 0; f < frame_count; ++f) {
+        int16_t pair[2] = {0, 0};
+        std::memcpy(pair, src, sizeof(pair));
+        const int32_t a0 = std::abs(static_cast<int32_t>(pair[0]));
+        const int32_t a1 = std::abs(static_cast<int32_t>(pair[1]));
+        out_mono[f] = static_cast<float>((a1 > a0) ? pair[1] : pair[0]) * kInv32768;
+        src += 4u;
+      }
+      return;
+    }
+  }
 
   for (uint32_t f = 0; f < frame_count; ++f) {
     const uint8_t* frame_ptr = data + static_cast<size_t>(f) * static_cast<size_t>(block_align);
-    if (mode == ChannelMode::AutoMax && channels > 1u) {
+    if (use_auto_max) {
       float best = read_sample(frame_ptr, 0u, fmt);
       float best_abs = std::fabs(best);
       for (uint32_t c = 1u; c < channels; ++c) {
