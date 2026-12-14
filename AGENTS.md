@@ -14,7 +14,9 @@ OpenMic is an ultra-lightweight native Windows C++20 Win32 tray and studio utili
   - `src/sound/` — synthesized PCM WAV audio cues and playback.
   - `src/ui/` — GDI/DIB studio UI renderer, HUD overlay pill, tray & main window.
   - `src/main.cpp` — WinMain entry point, single-instance IPC, CLI modes (`--minimized`, `--toggle-mute`, `--self-test`, `--render-preview`), and module wiring.
-- `resources/` — DPI-aware manifest (`PerMonitorV2`) and Win32 resource script.
+- `resources/` — DPI-aware manifest (`PerMonitorV2`), multi-size `.ico`, and Win32 resource/version script.
+- `tools/` — native Windows Installer SDK MSI builder (`make_msi.cpp`) and CustomAction DLL (`msi_custom_action.cpp`).
+- `scripts/` — MSI build helper (`build-msi.ps1`) and public GitHub + WinGet publisher (`publish-public-and-winget.ps1`).
 - `tests/` — fast unit and headless rendering tests registered with CTest.
 
 ## Build & Test
@@ -23,13 +25,14 @@ cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 .\build\Release\open-mic.exe --self-test | Out-String
+.\scripts\build-msi.ps1
 ```
 
 ## Conventions
 - Fix root causes rather than adding bandaid retries or compensating workarounds.
 - Keep tests fast, deterministic, quiet, and dry-run: never invoke real `SendInput` or `PlaySoundW` in automated tests.
 - Keep the audio callback path strictly zero-allocation and lock-free.
-- Preserve minimal resource usage (`~298 KB` exe, `< 3 MB` tray RAM, `~0.018%` VAD 1-core CPU).
+- Preserve minimal resource usage (static `/MT` single-file exe with zero VC++ Redist deps, `< 3 MB` tray RAM, `~0.016%` VAD 1-core CPU).
 - Keep all code `/W4` warning-free under MSVC and formatted cleanly with `.clang-format`.
 - In Windows source files, keep `#include <windows.h>` separated by a blank line above other Win32 SDK headers so `clang-format` never sorts them before `<windows.h>`.
 

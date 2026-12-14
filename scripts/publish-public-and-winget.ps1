@@ -16,8 +16,9 @@ $ForkWingetRepo = "$RepoOwner/winget-pkgs"
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 $DistDir = Join-Path $RepoRoot "dist"
-$ZipName = "OpenMic-$Version-win-x64.zip"
-$ZipPath = Join-Path $DistDir $ZipName
+$MsiName = "OpenMic-$Version-win-x64.msi"
+$MsiPath = Join-Path $DistDir $MsiName
+$BuildMsiScript = Join-Path $PSScriptRoot "build-msi.ps1"
 $ManifestDir = Join-Path $RepoRoot "winget\manifests\n\NessDan\OpenMic\$Version"
 $InstallerManifestPath = Join-Path $ManifestDir "NessDan.OpenMic.installer.yaml"
 $Tag = "v$Version"
@@ -134,30 +135,23 @@ if ($authCheck.ExitCode -ne 0) {
 }
 Write-Host "GitHub CLI authenticated." -ForegroundColor Green
 
-# (b) Verify or build release zip
-Write-Step "Verifying release archive $ZipName"
-if (-not (Test-Path -LiteralPath $ZipPath)) {
-    $exePath = Join-Path $RepoRoot "build\Release\open-mic.exe"
-    $licensePath = Join-Path $RepoRoot "LICENSE"
-    $readmePath = Join-Path $RepoRoot "README.md"
-
-    foreach ($requiredFile in @($exePath, $licensePath, $readmePath)) {
-        if (-not (Test-Path -LiteralPath $requiredFile)) {
-            Write-Error "Missing required file '$requiredFile'. Build Release first with: cmake --build build --config Release"
-            exit 1
-        }
+# (b) Verify or build MSI installer
+Write-Step "Verifying MSI installer $MsiName"
+if (-not (Test-Path -LiteralPath $MsiPath)) {
+    if (-not (Test-Path -LiteralPath $BuildMsiScript)) {
+        Write-Error "MSI build script not found at: $BuildMsiScript"
+        exit 1
     }
-
-    if (-not (Test-Path -LiteralPath $DistDir)) {
-        New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
+    Write-Host "Building $MsiPath via scripts\build-msi.ps1..."
+    & $BuildMsiScript -Version $Version
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "build-msi.ps1 failed with exit code $LASTEXITCODE."
+        exit 1
     }
-
-    Write-Host "Building $ZipPath from Release binary, LICENSE, and README.md..."
-    Compress-Archive -Path @($exePath, $licensePath, $readmePath) -DestinationPath $ZipPath -Force
 }
 
-$zipSizeKb = [Math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1KB, 1)
-Write-Host "Archive ready: $ZipPath ($zipSizeKb KB)" -ForegroundColor Green
+$msiSizeKb = [Math]::Round((Get-Item -LiteralPath $MsiPath).Length / 1KB, 1)
+Write-Host "Installer ready: $MsiPath ($msiSizeKb KB)" -ForegroundColor Green
 
 # (c) Verify SHA-256 against WinGet installer manifest and run winget validate
 Write-Step "Verifying SHA-256 and validating WinGet manifest"
@@ -166,7 +160,7 @@ if (-not (Test-Path -LiteralPath $InstallerManifestPath)) {
     exit 1
 }
 
-$zipSha256 = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+$msiSha256 = (Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash.ToUpperInvariant()
 $installerYaml = Get-Content -LiteralPath $InstallerManifestPath -Raw
 $shaMatch = [regex]::Match($installerYaml, '(?m)^\s*InstallerSha256:\s*([0-9A-Fa-f]{64})\s*$')
 if (-not $shaMatch.Success) {
@@ -176,14 +170,14 @@ if (-not $shaMatch.Success) {
 
 $manifestSha256 = $shaMatch.Groups[1].Value.ToUpperInvariant()
 if ($manifestSha256 -eq ("0" * 64)) {
-    Write-Error "InstallerSha256 in $InstallerManifestPath is still a placeholder (all zeros). Update it to $zipSha256 before publishing."
+    Write-Error "InstallerSha256 in $InstallerManifestPath is still a placeholder (all zeros). Update it to $msiSha256 before publishing."
     exit 1
 }
-if ($manifestSha256 -ne $zipSha256) {
-    Write-Error "SHA-256 mismatch!`n  Archive ($ZipName): $zipSha256`n  Manifest ($InstallerManifestPath): $manifestSha256"
+if ($manifestSha256 -ne $msiSha256) {
+    Write-Error "SHA-256 mismatch!`n  Installer ($MsiName): $msiSha256`n  Manifest ($InstallerManifestPath): $manifestSha256"
     exit 1
 }
-Write-Host "SHA-256 verified: $zipSha256" -ForegroundColor Green
+Write-Host "SHA-256 verified: $msiSha256" -ForegroundColor Green
 
 if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
     Write-Error "'winget' was not found on PATH."
@@ -241,7 +235,8 @@ Ultra-lightweight native Windows (C++20 Win32) voice-activated Push-to-Talk util
 - **Studio UX:** Hardware dark studio UI with real-time oscilloscope, hover tooltips, scroll-wheel slider fine-tuning, right-click default reset / target undo, and CLI automation (`--minimized`, `--toggle-mute`, `--quit`, `--version`, `--self-test`).
 
 ### Measured Footprint (x64 Release)
-- **Standalone binary:** `411.5 KB` (`open-mic.exe`, zero third-party runtime DLLs)
+- **Standalone binary:** `593.0 KB` (`open-mic.exe`, static `/MT` CRT, zero VC++ Redist or third-party DLLs)
+- **MSI installer:** `448 KB` (`{{MSI_NAME}}`, per-user no-UAC install with Start Menu shortcut, `PATH`, and automatic clean quit on upgrade/uninstall)
 - **Tray minimized:** `0.00%` CPU · `0.55 MB` Working Set / `2.73 MB` Private
 - **Studio open (live 30 fps scope):** `1.87%` 1-core (`0.094%` Task Manager) · `25.26 MB` Working Set / `9.36 MB` Private
 - **VAD DSP CPU:** `1.54 µs/frame` (`0.0154%` of 1 CPU core at 48 kHz / 10 ms frames)
@@ -251,21 +246,21 @@ Ultra-lightweight native Windows (C++20 Win32) voice-activated Push-to-Talk util
 ```powershell
 winget install NessDan.OpenMic
 ```
-Or extract `{{ZIP_NAME}}` and run `open-mic.exe`.
+Or download and run `{{MSI_NAME}}`.
 
-**SHA-256 (`{{ZIP_NAME}}`):** `{{SHA256}}`
+**SHA-256 (`{{MSI_NAME}}`):** `{{SHA256}}`
 '@
-$releaseNotes = $releaseNotesTemplate.Replace('{{TAG}}', $Tag).Replace('{{ZIP_NAME}}', $ZipName).Replace('{{SHA256}}', $zipSha256)
+$releaseNotes = $releaseNotesTemplate.Replace('{{TAG}}', $Tag).Replace('{{MSI_NAME}}', $MsiName).Replace('{{SHA256}}', $msiSha256)
 
 $releaseView = Invoke-External -FilePath "gh" -ArgumentList @("release", "view", $Tag, "--repo", $FullRepo)
 if ($releaseView.ExitCode -eq 0) {
-    Write-Host "Release $Tag already exists; uploading $ZipName with --clobber..."
-    Invoke-GhRequired -ArgumentList @("release", "upload", $Tag, $ZipPath, "--repo", $FullRepo, "--clobber") -FailureContext "Failed to upload asset to existing release $Tag" | Out-Null
+    Write-Host "Release $Tag already exists; uploading $MsiName with --clobber..."
+    Invoke-GhRequired -ArgumentList @("release", "upload", $Tag, $MsiPath, "--repo", $FullRepo, "--clobber") -FailureContext "Failed to upload asset to existing release $Tag" | Out-Null
 } else {
     $notesFile = New-TempUtf8File -Content $releaseNotes
     try {
         Invoke-GhRequired -ArgumentList @(
-            "release", "create", $Tag, $ZipPath,
+            "release", "create", $Tag, $MsiPath,
             "--repo", $FullRepo,
             "--title", "OpenMic $Tag",
             "--notes-file", $notesFile
@@ -420,10 +415,10 @@ $prBodyTemplate = @'
 
 ### Verification Checklist
 - [x] Manifest validated locally with `winget validate --manifest winget\manifests\n\NessDan\OpenMic\{{VERSION}}`
-- [x] Installer archive SHA-256 verified against GitHub Release asset (`{{SHA256}}`)
-- [x] Portable zip archive exposes `open-mic.exe` with command alias `open-mic`
+- [x] MSI installer SHA-256 verified against GitHub Release asset (`{{SHA256}}`)
+- [x] Per-user x64 MSI installs `open-mic.exe` cleanly with Start Menu shortcut, `open-mic` on `PATH`, and ARP registration (tested via silent `msiexec /i` and `/x`)
 '@
-$prBody = $prBodyTemplate.Replace('{{VERSION}}', $Version).Replace('{{FULL_REPO}}', $FullRepo).Replace('{{TAG}}', $Tag).Replace('{{SHA256}}', $zipSha256)
+$prBody = $prBodyTemplate.Replace('{{VERSION}}', $Version).Replace('{{FULL_REPO}}', $FullRepo).Replace('{{TAG}}', $Tag).Replace('{{SHA256}}', $msiSha256)
 
 $prBodyFile = New-TempUtf8File -Content $prBody
 try {

@@ -28,8 +28,8 @@ winget install NessDan.OpenMic
 ```
 Once installed, launch OpenMic from Start / terminal with `open-mic`.
 
-### Portable Zip
-Download `OpenMic-1.0.0-win-x64.zip` from [GitHub Releases](https://github.com/NessDan/open-mic/releases/latest), extract it anywhere, and run `open-mic.exe` — no installer, no `.NET`/Electron runtime, no background services.
+### Windows Installer (MSI)
+Download `OpenMic-1.0.0-win-x64.msi` from [GitHub Releases](https://github.com/NessDan/open-mic/releases/latest) and double-click to install per-user (no UAC prompt required; adds **OpenMic** to your Start Menu, adds `open-mic` to `PATH`, and cleanly closes any running instance on upgrade or uninstall). Zero `.NET`, Electron, or VC++ Redistributable runtime required.
 
 ---
 
@@ -74,7 +74,7 @@ Download `OpenMic-1.0.0-win-x64.zip` from [GitHub Releases](https://github.com/N
 
 | Metric | Measured Value |
 | :--- | :--- |
-| **Standalone executable** (`open-mic.exe`) | `411.5 KB` (zero third-party runtime DLLs) |
+| **Standalone executable** (`open-mic.exe`) | `593.0 KB` (static CRT `/MT`, zero VC++ Redist or external DLLs) |
 | **Tray minimized** (CPU / RAM) | `0.00%` CPU · `0.55 MB` Working Set / `2.73 MB` Private |
 | **Studio window open** (live 30 fps scope) | `1.87%` 1-core (`0.094%` Task Manager) · `25.26 MB` Working Set / `9.36 MB` Private |
 | **VAD DSP CPU** (48 kHz / 10 ms frames) | `1.54 µs/frame` (`0.0154%` of 1 CPU core) |
@@ -116,6 +116,7 @@ cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 .\build\Release\open-mic.exe --self-test | Out-String
+.\scripts\build-msi.ps1             # Build dist\OpenMic-1.0.0-win-x64.msi
 ```
 
 ---

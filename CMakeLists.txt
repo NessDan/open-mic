@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 enable_testing()
 
 add_library(openmic_core STATIC
@@ -89,3 +93,67 @@ add_executable(openmic_tests
 target_link_libraries(openmic_tests PRIVATE openmic_core)
 
 add_test(NAME openmic_tests COMMAND openmic_tests)
+
+add_library(openmic_msi_ca SHARED
+  tools/msi_custom_action.cpp
+  tools/msi_custom_action.def
+)
+
+target_compile_definitions(openmic_msi_ca PRIVATE
+  UNICODE
+  _UNICODE
+  WIN32_LEAN_AND_MEAN
+  NOMINMAX
+)
+
+if(MSVC)
+  target_compile_options(openmic_msi_ca PRIVATE
+    /W4
+    /permissive-
+    /utf-8
+    $<$<CONFIG:Release>:/O2>
+    $<$<CONFIG:Release>:/GL>
+  )
+  target_link_options(openmic_msi_ca PRIVATE
+    $<$<CONFIG:Release>:/LTCG>
+  )
+endif()
+
+target_link_libraries(openmic_msi_ca PRIVATE
+  advapi32
+)
+
+add_executable(openmic_make_msi
+  tools/make_msi.cpp
+)
+
+target_include_directories(openmic_make_msi PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_compile_definitions(openmic_make_msi PRIVATE
+  UNICODE
+  _UNICODE
+  WIN32_LEAN_AND_MEAN
+  NOMINMAX
+)
+
+if(MSVC)
+  target_compile_options(openmic_make_msi PRIVATE
+    /W4
+    /permissive-
+    /utf-8
+    $<$<CONFIG:Release>:/O2>
+    $<$<CONFIG:Release>:/GL>
+  )
+  target_link_options(openmic_make_msi PRIVATE
+    $<$<CONFIG:Release>:/LTCG>
+  )
+endif()
+
+target_link_libraries(openmic_make_msi PRIVATE
+  msi
+  ole32
+  rpcrt4
+  shell32
+)

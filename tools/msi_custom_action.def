@@ -1,0 +1,4 @@
+LIBRARY openmic_msi_ca
+EXPORTS
+  QuitOpenMic
+  CleanupStartupRunKey
