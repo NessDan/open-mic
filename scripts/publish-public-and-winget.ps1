@@ -130,8 +130,21 @@ if ($authCheck.ExitCode -ne 0) {
     Write-Host "Sign in from your normal PowerShell terminal and re-run this script:" -ForegroundColor Yellow
     Write-Host "  gh auth login" -ForegroundColor White
     Write-Host "Or refresh token scopes if already logged in:" -ForegroundColor Yellow
-    Write-Host "  gh auth refresh -h github.com -s public_repo" -ForegroundColor White
+    Write-Host "  gh auth refresh -h github.com -s repo,workflow" -ForegroundColor White
     exit 1
+}
+$scopesMatch = [regex]::Match($authCheck.Output, '(?im)Token scopes:\s*(.+)$')
+if ($scopesMatch.Success) {
+    $scopesText = $scopesMatch.Groups[1].Value
+    $hasRepoScope = ($scopesText -match "(?i)(^|[\s,'])repo([\s,']|$)") -or ($scopesText -match "(?i)(^|[\s,'])public_repo([\s,']|$)")
+    $hasWorkflowScope = ($scopesText -match "(?i)(^|[\s,'])workflow([\s,']|$)")
+    if (-not $hasRepoScope -or -not $hasWorkflowScope) {
+        Write-Host "GitHub CLI token is missing required scope(s) for release creation / winget-pkgs PRs." -ForegroundColor Yellow
+        Write-Host "Current scopes: $scopesText" -ForegroundColor Yellow
+        Write-Host "Run this command and re-run the script:" -ForegroundColor Yellow
+        Write-Host "  gh auth refresh -h github.com -s repo,workflow" -ForegroundColor White
+        exit 1
+    }
 }
 Write-Host "GitHub CLI authenticated." -ForegroundColor Green
 
@@ -199,6 +212,7 @@ $currentVisibility = (Invoke-GhRequired -ArgumentList @("repo", "view", $FullRep
 if ($currentVisibility -ne "PUBLIC") {
     Write-Host "Switching $FullRepo visibility from $currentVisibility to PUBLIC..."
     Invoke-GhRequired -ArgumentList @("repo", "edit", $FullRepo, "--visibility", "public", "--accept-visibility-change-consequences") -FailureContext "Failed to make $FullRepo public" | Out-Null
+    Start-Sleep -Seconds 3
 } else {
     Write-Host "$FullRepo is already public."
 }
@@ -292,7 +306,19 @@ if (Get-Command wingetcreate -ErrorAction SilentlyContinue) {
 
 Write-Host "wingetcreate not found; submitting via pure gh api (no 3 GB git clone)..."
 
-# Ensure fork exists
+$ghLogin = (Invoke-GhRequired -ArgumentList @("api", "user", "--jq", ".login") -FailureContext "Failed to query authenticated GitHub login").Trim()
+if (-not [string]::IsNullOrWhiteSpace($ghLogin)) {
+    $ForkWingetRepo = "$ghLogin/winget-pkgs"
+} else {
+    $ghLogin = $RepoOwner
+}
+
+$defaultBranch = (Invoke-GhRequired -ArgumentList @("api", "repos/$UpstreamWingetRepo", "--jq", ".default_branch") -FailureContext "Failed to query default branch of $UpstreamWingetRepo").Trim()
+if ([string]::IsNullOrWhiteSpace($defaultBranch)) {
+    $defaultBranch = "master"
+}
+
+# Ensure fork exists and its default branch git ref is populated
 $forkCheck = Invoke-External -FilePath "gh" -ArgumentList @("api", "repos/$ForkWingetRepo", "--silent")
 $newlyForked = $false
 if ($forkCheck.ExitCode -ne 0) {
@@ -300,23 +326,19 @@ if ($forkCheck.ExitCode -ne 0) {
     Invoke-GhRequired -ArgumentList @("repo", "fork", $UpstreamWingetRepo, "--clone=false") -FailureContext "Failed to fork $UpstreamWingetRepo" | Out-Null
     $newlyForked = $true
 
+    Write-Host "Waiting for GitHub to populate $ForkWingetRepo/$defaultBranch..."
     $forkReady = $false
-    for ($attempt = 1; $attempt -le 15; $attempt++) {
+    for ($attempt = 1; $attempt -le 45; $attempt++) {
         Start-Sleep -Seconds 2
-        $probe = Invoke-External -FilePath "gh" -ArgumentList @("api", "repos/$ForkWingetRepo", "--silent")
+        $probe = Invoke-External -FilePath "gh" -ArgumentList @("api", "repos/$ForkWingetRepo/git/ref/heads/$defaultBranch", "--silent")
         if ($probe.ExitCode -eq 0) {
             $forkReady = $true
             break
         }
     }
     if (-not $forkReady) {
-        throw "Timed out waiting for fork $ForkWingetRepo to become ready on GitHub."
+        throw "Timed out waiting for fork $ForkWingetRepo/$defaultBranch git ref to become ready on GitHub."
     }
-}
-
-$defaultBranch = (Invoke-GhRequired -ArgumentList @("api", "repos/$UpstreamWingetRepo", "--jq", ".default_branch") -FailureContext "Failed to query default branch of $UpstreamWingetRepo").Trim()
-if ([string]::IsNullOrWhiteSpace($defaultBranch)) {
-    $defaultBranch = "master"
 }
 
 if (-not $newlyForked) {
@@ -375,7 +397,7 @@ $newTreeSha = Invoke-GhApiJson -Endpoint "repos/$ForkWingetRepo/git/trees" -Meth
 $newCommitSha = Invoke-GhApiJson -Endpoint "repos/$ForkWingetRepo/git/commits" -Method "POST" -Body @{
     message = $prTitle
     tree    = $newTreeSha
-    parents = @($baseCommitSha)
+    parents = [string[]]@($baseCommitSha)
 } -Jq ".sha"
 
 $branchName = "nessdan-openmic-$Version"
@@ -395,7 +417,7 @@ if ($refCheck.ExitCode -eq 0) {
 $existingPr = (Invoke-GhRequired -ArgumentList @(
     "pr", "list",
     "--repo", $UpstreamWingetRepo,
-    "--head", "${RepoOwner}:$branchName",
+    "--head", "${ghLogin}:$branchName",
     "--state", "open",
     "--json", "url",
     "--jq", ".[0].url // empty"
@@ -425,7 +447,7 @@ try {
     $prUrl = (Invoke-GhRequired -ArgumentList @(
         "pr", "create",
         "--repo", $UpstreamWingetRepo,
-        "--head", "${RepoOwner}:$branchName",
+        "--head", "${ghLogin}:$branchName",
         "--base", $defaultBranch,
         "--title", $prTitle,
         "--body-file", $prBodyFile
