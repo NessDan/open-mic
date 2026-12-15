@@ -8,6 +8,8 @@
 #endif
 #include <windows.h>
 
+#include <shellapi.h>
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -125,6 +127,82 @@ std::wstring query_hwnd_exe_name(HWND hwnd) {
   return std::wstring(base);
 }
 
+bool equals_ignore_case(std::wstring_view a, const wchar_t* b) {
+  const std::wstring tmp(a);
+  return _wcsicmp(tmp.c_str(), b) == 0;
+}
+
+bool is_shell_or_desktop_class(std::wstring_view cls) {
+  static constexpr const wchar_t* kShellClasses[] = {
+      L"Progman",
+      L"WorkerW",
+      L"Shell_TrayWnd",
+      L"Shell_SecondaryTrayWnd",
+      L"MultitaskingViewFrame",
+      L"TaskListThumbnailWnd",
+      L"XamlExplorerHostIslandWindow",
+      L"ForegroundStaging",
+  };
+  for (const wchar_t* c : kShellClasses) {
+    if (equals_ignore_case(cls, c)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool is_excluded_non_game_exe(std::wstring_view exe_path_or_name) {
+  const std::wstring_view base = extract_exe_basename(exe_path_or_name);
+  if (base.empty()) {
+    return false;
+  }
+  static constexpr const wchar_t* kNonGameExes[] = {
+      L"explorer.exe",
+      L"open-mic.exe",
+      L"searchhost.exe",
+      L"startmenuexperiencehost.exe",
+      L"shellexperiencehost.exe",
+      L"lockapp.exe",
+      L"textinputhost.exe",
+      L"widgets.exe",
+      L"snippingtool.exe",
+      L"screenclippinghost.exe",
+      L"taskmgr.exe",
+      L"dwm.exe",
+      L"csrss.exe",
+      L"chrome.exe",
+      L"msedge.exe",
+      L"firefox.exe",
+      L"brave.exe",
+      L"opera.exe",
+      L"vivaldi.exe",
+      L"arc.exe",
+      L"discord.exe",
+      L"slack.exe",
+      L"teams.exe",
+      L"ms-teams.exe",
+      L"spotify.exe",
+      L"vlc.exe",
+      L"mpv.exe",
+      L"mpc-hc64.exe",
+      L"obs64.exe",
+      L"code.exe",
+      L"cursor.exe",
+      L"devenv.exe",
+      L"windowsterminal.exe",
+      L"powershell.exe",
+      L"pwsh.exe",
+      L"cmd.exe",
+      L"notepad.exe",
+  };
+  for (const wchar_t* ex : kNonGameExes) {
+    if (equals_ignore_case(base, ex)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 enum class ActionKind : uint8_t {
   None = 0,
   SendKey,
@@ -208,7 +286,7 @@ struct KeyController::Impl {
   uint32_t cough_mute_vk = 0;
   bool swallow_mute_key = true;
   bool chat_guard_enter = true;
-  FocusScope focus_scope = FocusScope::TargetGamesOnly;
+  FocusScope focus_scope = FocusScope::Fullscreen;
   std::vector<std::wstring> target_games = AppConfig{}.target_games;
 
   bool voice_active = false;
@@ -219,7 +297,14 @@ struct KeyController::Impl {
   bool chat_paused = false;
   uint64_t chat_pause_start_ms = 0;
   bool focused_is_target = false;
+  bool focused_is_fullscreen = false;
   std::wstring focused_exe_name;
+
+  // Cached foreground HWND -> exe basename (accessed on dispatch thread or before start_hooks).
+  std::mutex fg_cache_mutex;
+  HWND cached_fg_hwnd = nullptr;
+  DWORD cached_fg_pid = 0;
+  std::wstring cached_fg_exe;
 
   bool mute_physically_down = false;
   bool swallowed_mute_down = false;
@@ -235,11 +320,12 @@ struct KeyController::Impl {
   std::atomic<bool> chat_paused_atomic{false};
   std::atomic<uint64_t> chat_pause_start_atomic{0};
   std::atomic<bool> focused_is_target_atomic{false};
+  std::atomic<bool> focused_is_fullscreen_atomic{false};
+  std::atomic<bool> scope_active_atomic{false};
   std::atomic<bool> capturing_key_atomic{false};
   std::atomic<uint32_t> mute_vk_atomic{'V'};
   std::atomic<uint32_t> cough_mute_vk_atomic{0};
   std::atomic<bool> chat_guard_armed_atomic{false};
-  std::atomic<bool> focus_global_atomic{false};
   std::atomic<bool> want_mouse_hook_atomic{false};
 
   // Protected by callback_mutex.
@@ -282,7 +368,19 @@ struct KeyController::Impl {
   static std::atomic<Impl*> active_hook_instance;
 
   bool is_scope_active_locked() const {
-    return focus_scope == FocusScope::Global || focused_is_target;
+    switch (focus_scope) {
+      case FocusScope::Global:
+        return true;
+      case FocusScope::TargetGamesOnly:
+        return focused_is_target;
+      case FocusScope::Fullscreen:
+        return focused_is_fullscreen;
+    }
+    return false;
+  }
+
+  void sync_scope_atomic_locked() {
+    scope_active_atomic.store(is_scope_active_locked(), std::memory_order_release);
   }
 
   void sync_mouse_hook_demand_locked() {
@@ -379,8 +477,7 @@ struct KeyController::Impl {
         }
         break;
       case ActionKind::ForegroundHwnd: {
-        const std::wstring exe_name = query_hwnd_exe_name(action.hwnd);
-        update_focused_exe(exe_name, /*always_notify=*/false, /*force_sync=*/true);
+        inspect_and_update_foreground_hwnd(action.hwnd, /*force_sync=*/true);
         break;
       }
     }
@@ -516,22 +613,97 @@ struct KeyController::Impl {
     dispatch_running.store(false, std::memory_order_release);
   }
 
-  void update_focused_exe(const std::wstring& exe_name, bool always_notify, bool force_sync) {
+  void inspect_and_update_foreground_hwnd(HWND hwnd, bool force_sync) {
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+      update_focused_window(L"", /*is_fullscreen=*/false, /*always_notify=*/false, force_sync);
+      return;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+
+    std::wstring exe_name;
+    {
+      std::lock_guard<std::mutex> cache_lock(fg_cache_mutex);
+      if (hwnd == cached_fg_hwnd && pid != 0 && pid == cached_fg_pid) {
+        exe_name = cached_fg_exe;
+      } else {
+        exe_name = query_hwnd_exe_name(hwnd);
+        cached_fg_hwnd = hwnd;
+        cached_fg_pid = pid;
+        cached_fg_exe = exe_name;
+      }
+    }
+
+    FullscreenCandidateInfo info;
+    info.is_visible = IsWindowVisible(hwnd) != FALSE;
+    info.is_minimized = IsIconic(hwnd) != FALSE;
+    info.is_desktop_or_shell = (hwnd == GetDesktopWindow() || hwnd == GetShellWindow());
+
+    wchar_t class_buf[128]{};
+    const int cls_len = GetClassNameW(hwnd, class_buf, 128);
+    if (cls_len > 0) {
+      info.class_name.assign(class_buf, static_cast<size_t>(cls_len));
+    }
+    info.exe_name = exe_name;
+
+    if (info.is_visible && !info.is_minimized && !info.is_desktop_or_shell) {
+      const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+      info.has_caption = (style & WS_CAPTION) == WS_CAPTION;
+      info.is_maximized = (IsZoomed(hwnd) != FALSE) || ((style & WS_MAXIMIZE) != 0);
+
+      RECT cli{};
+      if (GetClientRect(hwnd, &cli)) {
+        POINT tl{0, 0};
+        POINT br{cli.right, cli.bottom};
+        if (ClientToScreen(hwnd, &tl) && ClientToScreen(hwnd, &br)) {
+          info.client_screen_rect = {tl.x, tl.y, br.x, br.y};
+        }
+      }
+
+      HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      if (mon != nullptr) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+          info.monitor_rect = mi.rcMonitor;
+        }
+      }
+
+      QUERY_USER_NOTIFICATION_STATE quns = QUNS_NOT_PRESENT;
+      if (SUCCEEDED(SHQueryUserNotificationState(&quns)) && quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+        info.d3d_exclusive_fullscreen = true;
+      }
+    }
+
+    const bool is_fullscreen = KeyController::is_fullscreen_game_candidate(info);
+    update_focused_window(exe_name, is_fullscreen, /*always_notify=*/false, force_sync);
+  }
+
+  void update_focused_window(const std::wstring& exe_name, bool is_fullscreen, bool always_notify,
+                             bool force_sync) {
     ActionBatch batch;
     {
       std::lock_guard<std::mutex> lock(state_mutex);
+      const bool prev_scope = is_scope_active_locked();
       const bool next_is_target = KeyController::exe_matches_target_list(exe_name, target_games);
-      const bool changed = (next_is_target != focused_is_target) || (exe_name != focused_exe_name);
+      const bool changed = (next_is_target != focused_is_target) ||
+                           (is_fullscreen != focused_is_fullscreen) ||
+                           (exe_name != focused_exe_name);
       focused_exe_name = exe_name;
       focused_is_target = next_is_target;
+      focused_is_fullscreen = is_fullscreen;
       focused_is_target_atomic.store(next_is_target, std::memory_order_release);
-      if (!is_scope_active_locked() && cough_muted) {
+      focused_is_fullscreen_atomic.store(is_fullscreen, std::memory_order_release);
+      const bool next_scope = is_scope_active_locked();
+      sync_scope_atomic_locked();
+      if (!next_scope && cough_muted) {
         cough_muted = false;
         cough_muted_atomic.store(false, std::memory_order_release);
       }
       reconcile_ptt_locked(batch);
-      if (always_notify || changed) {
-        batch.push_focus_change(next_is_target, exe_name);
+      if (always_notify || changed || (next_scope != prev_scope)) {
+        batch.push_focus_change(next_scope, exe_name);
       }
     }
     if (force_sync) {
@@ -560,8 +732,7 @@ struct KeyController::Impl {
       if (!matches_mute && !matches_cough && !matches_chat_guard) {
         return false;
       }
-      if (ev.is_down && !focus_global_atomic.load(std::memory_order_acquire) &&
-          !focused_is_target_atomic.load(std::memory_order_acquire)) {
+      if (ev.is_down && !scope_active_atomic.load(std::memory_order_acquire)) {
         return false;
       }
     }
@@ -817,8 +988,6 @@ void KeyController::apply_config(const AppConfig& cfg) {
     impl_->cough_mute_vk_atomic.store(impl_->cough_mute_vk, std::memory_order_release);
     impl_->chat_guard_armed_atomic.store(impl_->chat_guard_enter && is_printable_vk(impl_->ptt_vk),
                                          std::memory_order_release);
-    impl_->focus_global_atomic.store(impl_->focus_scope == FocusScope::Global,
-                                     std::memory_order_release);
     impl_->sync_mouse_hook_demand_locked();
 
     if (!impl_->chat_guard_enter || !is_printable_vk(impl_->ptt_vk)) {
@@ -839,6 +1008,11 @@ void KeyController::apply_config(const AppConfig& cfg) {
     impl_->focused_is_target =
         exe_matches_target_list(impl_->focused_exe_name, impl_->target_games);
     impl_->focused_is_target_atomic.store(impl_->focused_is_target, std::memory_order_release);
+    impl_->sync_scope_atomic_locked();
+    if (!impl_->is_scope_active_locked() && impl_->cough_muted) {
+      impl_->cough_muted = false;
+      impl_->cough_muted_atomic.store(false, std::memory_order_release);
+    }
 
     impl_->reconcile_ptt_locked(batch);
   }
@@ -1054,8 +1228,36 @@ bool KeyController::is_target_focused() const {
   return impl_->focused_is_target_atomic.load(std::memory_order_acquire);
 }
 
+bool KeyController::is_fullscreen_focused() const {
+  return impl_->focused_is_fullscreen_atomic.load(std::memory_order_acquire);
+}
+
+bool KeyController::is_scope_active() const {
+  return impl_->scope_active_atomic.load(std::memory_order_acquire);
+}
+
+void KeyController::refresh_foreground_window() {
+  if (impl_->dry_run) {
+    return;
+  }
+  HWND fg = GetForegroundWindow();
+  if (impl_->dispatch_running.load(std::memory_order_acquire)) {
+    DispatchAction action;
+    action.kind = ActionKind::ForegroundHwnd;
+    action.hwnd = fg;
+    impl_->enqueue_single_action(std::move(action));
+  } else {
+    impl_->inspect_and_update_foreground_hwnd(fg, /*force_sync=*/false);
+  }
+}
+
 void KeyController::set_focused_exe_for_test(const std::wstring& exe_name) {
-  impl_->update_focused_exe(exe_name, /*always_notify=*/true, /*force_sync=*/false);
+  set_focused_window_for_test(exe_name, /*is_fullscreen=*/false);
+}
+
+void KeyController::set_focused_window_for_test(const std::wstring& exe_name, bool is_fullscreen) {
+  impl_->update_focused_window(exe_name, is_fullscreen, /*always_notify=*/true,
+                               /*force_sync=*/false);
 }
 
 bool KeyController::handle_key_event(const KeyEventInput& ev) {
@@ -1286,6 +1488,39 @@ bool KeyController::exe_matches_target_list(const std::wstring& exe_name,
     }
   }
   return false;
+}
+
+bool KeyController::is_fullscreen_game_candidate(const FullscreenCandidateInfo& info) {
+  if (!info.is_visible || info.is_minimized || info.is_desktop_or_shell) {
+    return false;
+  }
+  if (!info.class_name.empty() && is_shell_or_desktop_class(info.class_name)) {
+    return false;
+  }
+  if (is_excluded_non_game_exe(info.exe_name)) {
+    return false;
+  }
+
+  if (info.d3d_exclusive_fullscreen) {
+    return true;
+  }
+
+  // Standard maximized desktop windows with a title bar are not borderless games (even when the
+  // Windows taskbar is set to auto-hide).
+  if (info.has_caption && info.is_maximized) {
+    return false;
+  }
+
+  const LONG mon_w = info.monitor_rect.right - info.monitor_rect.left;
+  const LONG mon_h = info.monitor_rect.bottom - info.monitor_rect.top;
+  if (mon_w <= 0 || mon_h <= 0) {
+    return false;
+  }
+
+  return info.client_screen_rect.left <= info.monitor_rect.left + 1 &&
+         info.client_screen_rect.top <= info.monitor_rect.top + 1 &&
+         info.client_screen_rect.right >= info.monitor_rect.right - 1 &&
+         info.client_screen_rect.bottom >= info.monitor_rect.bottom - 1;
 }
 
 void KeyController::send_os_key(uint32_t vk, bool down) {

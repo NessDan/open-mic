@@ -55,6 +55,7 @@ constexpr UINT kMsgBindDone = WM_APP + 7;
 constexpr UINT kMsgAddGameDone = WM_APP + 8;
 constexpr UINT kMsgQuitApp = WM_APP + 9;
 constexpr UINT_PTR kTimerPostBootTrim = 1;
+constexpr UINT_PTR kTimerForegroundScopeCheck = 2;
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -659,9 +660,13 @@ struct AppRuntime {
   }
 
   void sync_hud_on_ui_thread() {
+    const bool scope_ok = key_controller.is_scope_active();
+    telemetry.scope_active.store(scope_ok, std::memory_order_release);
+    telemetry.focused_fullscreen.store(key_controller.is_fullscreen_focused(),
+                                       std::memory_order_release);
     hud_overlay.update(config.hud_mode, config.hud_corner,
                        telemetry.muted.load(std::memory_order_acquire),
-                       telemetry.transmitting.load(std::memory_order_acquire));
+                       telemetry.transmitting.load(std::memory_order_acquire), scope_ok);
   }
 
   void apply_new_config_on_ui_thread(const AppConfig& raw_next) {
@@ -935,6 +940,10 @@ struct AppRuntime {
           }
           return 0;
         }
+        if (wp == kTimerForegroundScopeCheck) {
+          key_controller.refresh_foreground_window();
+          return 0;
+        }
         return DefWindowProcW(hwnd, msg, wp, lp);
 
       case WM_QUERYENDSESSION:
@@ -1026,6 +1035,8 @@ struct AppRuntime {
     app_window.destroy();
 
     if (dispatch_hwnd != nullptr) {
+      KillTimer(dispatch_hwnd, kTimerForegroundScopeCheck);
+      KillTimer(dispatch_hwnd, kTimerPostBootTrim);
       DestroyWindow(dispatch_hwnd);
       dispatch_hwnd = nullptr;
     }
@@ -1178,12 +1189,18 @@ int run_gui(HINSTANCE hinst, bool cli_minimized) {
                                          now_transmitting);
         rt->post_dispatch(kMsgSyncHud);
       },
-      [rt = runtime.get()](bool /*is_target*/, const std::wstring& exe_name) {
+      [rt = runtime.get()](bool scope_ok, const std::wstring& exe_name) {
         rt->telemetry.set_focused_exe_name(exe_name);
+        rt->telemetry.scope_active.store(scope_ok, std::memory_order_release);
+        rt->telemetry.focused_fullscreen.store(rt->key_controller.is_fullscreen_focused(),
+                                               std::memory_order_release);
+        rt->post_dispatch(kMsgSyncHud);
       });
 
-  runtime->sync_hud_on_ui_thread();
   runtime->key_controller.start_hooks();
+  runtime->key_controller.refresh_foreground_window();
+  runtime->sync_hud_on_ui_thread();
+  SetTimer(runtime->dispatch_hwnd, kTimerForegroundScopeCheck, 500, nullptr);
   runtime->audio_capture.start(
       runtime->config.audio_device_id, runtime->config.channel_mode,
       [rt = runtime.get()](const float* samples, size_t count, uint32_t sample_rate) {

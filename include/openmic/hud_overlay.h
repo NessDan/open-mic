@@ -16,7 +16,8 @@ class HudOverlay {
 
   bool create(HINSTANCE hinst);
   void destroy();
-  void update(HudMode mode, HudCorner corner, bool muted, bool transmitting);
+  void update(HudMode mode, HudCorner corner, bool muted, bool transmitting,
+              bool scope_active = true);
   bool is_visible() const;
 
  private:

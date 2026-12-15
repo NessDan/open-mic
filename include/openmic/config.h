@@ -26,7 +26,7 @@ struct AppConfig {
   bool swallow_mute_key = true;
   bool chat_guard_enter = true;
 
-  FocusScope focus_scope = FocusScope::TargetGamesOnly;
+  FocusScope focus_scope = FocusScope::Fullscreen;
   std::vector<std::wstring> target_games = {
       L"project8.exe",
       L"deadlock.exe",

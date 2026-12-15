@@ -190,8 +190,10 @@ const char* focus_scope_to_str(FocusScope scope) {
     case FocusScope::Global:
       return "global";
     case FocusScope::TargetGamesOnly:
-    default:
       return "target_games_only";
+    case FocusScope::Fullscreen:
+    default:
+      return "fullscreen";
   }
 }
 
@@ -203,6 +205,11 @@ bool parse_focus_scope(std::string_view sv, FocusScope& out) {
   }
   if (iequals_ascii(sv, "target_games_only") || iequals_ascii(sv, "targetgamesonly") || sv == "1") {
     out = FocusScope::TargetGamesOnly;
+    return true;
+  }
+  if (iequals_ascii(sv, "fullscreen") || iequals_ascii(sv, "fullscreen_only") ||
+      iequals_ascii(sv, "borderless") || sv == "2") {
+    out = FocusScope::Fullscreen;
     return true;
   }
   return false;
@@ -393,8 +400,9 @@ void clamp_config(AppConfig& cfg) {
     cfg.cough_mute_vk = 0;
   }
 
-  if (cfg.focus_scope != FocusScope::Global && cfg.focus_scope != FocusScope::TargetGamesOnly) {
-    cfg.focus_scope = FocusScope::TargetGamesOnly;
+  if (cfg.focus_scope != FocusScope::Global && cfg.focus_scope != FocusScope::TargetGamesOnly &&
+      cfg.focus_scope != FocusScope::Fullscreen) {
+    cfg.focus_scope = FocusScope::Fullscreen;
   }
 
   cfg.cue_volume_pct = std::clamp(cfg.cue_volume_pct, 0, 100);

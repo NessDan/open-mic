@@ -718,5 +718,55 @@ void run_ui_render_tests() {
           std::memcmp(cached_surf.pixels, ref_surf.pixels, byte_count) == 0,
           "Hiding tooltip and changing config must invalidate and restore full frame cleanly");
     }
+
+    // 7. Fullscreen auto-detect scope rendering (armed on desktop + active fullscreen game)
+    // and static-chrome cache invalidation when focused_fullscreen transitions.
+    {
+      DibSurface fs_armed;
+      DibSurface fs_active;
+      DibSurface fs_ref;
+      TEST_ASSERT(fs_armed.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight));
+      TEST_ASSERT(fs_active.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight));
+      TEST_ASSERT(fs_ref.create(UiRenderer::kLogicalWidth, UiRenderer::kLogicalHeight));
+
+      UiRenderer fs_renderer;
+      UiViewModel armed_vm = make_listening_vm();
+      armed_vm.config.focus_scope = FocusScope::Fullscreen;
+      armed_vm.focused_fullscreen = false;
+      armed_vm.focused_exe_name = L"explorer.exe";
+
+      std::vector<UiHitRegion> regions_armed;
+      std::vector<UiTooltipRegion> tips_armed;
+      fs_renderer.render_studio(fs_armed, armed_vm, 1.0f, &regions_armed, &tips_armed);
+      TEST_ASSERT(regions_armed.size() == kAllInteractiveControls.size());
+      TEST_ASSERT(tips_armed.size() == kAllTooltipTargets.size());
+
+      const size_t total_px =
+          static_cast<size_t>(fs_armed.width) * static_cast<size_t>(fs_armed.height);
+      for (size_t i = 0; i < total_px; ++i) {
+        TEST_ASSERT((fs_armed.pixels[i] >> 24) == 0xFFu);
+      }
+
+      UiViewModel active_vm = armed_vm;
+      active_vm.focused_fullscreen = true;
+      active_vm.focused_exe_name = L"helldivers2.exe";
+
+      std::vector<UiHitRegion> regions_active;
+      std::vector<UiTooltipRegion> tips_active;
+      fs_renderer.render_studio(fs_active, active_vm, 1.0f, &regions_active, &tips_active);
+      TEST_ASSERT(regions_active.size() == kAllInteractiveControls.size());
+      TEST_ASSERT(tips_active.size() == kAllTooltipTargets.size());
+      for (size_t i = 0; i < total_px; ++i) {
+        TEST_ASSERT((fs_active.pixels[i] >> 24) == 0xFFu);
+      }
+
+      UiRenderer fresh_fs;
+      fresh_fs.render_studio(fs_ref, active_vm, 1.0f);
+      TEST_ASSERT_MSG(
+          std::memcmp(fs_active.pixels, fs_ref.pixels, byte_count) == 0,
+          "Transitioning focused_fullscreen must invalidate static chrome cache cleanly");
+      TEST_ASSERT_MSG(std::memcmp(fs_armed.pixels, fs_active.pixels, byte_count) != 0,
+                      "Fullscreen armed and fullscreen active views must visually differ");
+    }
   }
 }

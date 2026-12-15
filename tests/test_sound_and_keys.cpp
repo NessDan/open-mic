@@ -503,6 +503,136 @@ void test_key_controller_capture_and_helpers() {
   TEST_ASSERT(captured_exe == L"r5apex.exe");
 }
 
+void test_fullscreen_game_detection_and_scope() {
+  using openmic::FullscreenCandidateInfo;
+
+  // 1. Pure Win32 candidate geometry & exclusion tests.
+  {
+    // Borderless fullscreen 2560x1440 game -> true.
+    FullscreenCandidateInfo borderless;
+    borderless.is_visible = true;
+    borderless.client_screen_rect = {0, 0, 2560, 1440};
+    borderless.monitor_rect = {0, 0, 2560, 1440};
+    borderless.class_name = L"SDL_app";
+    borderless.exe_name = L"newindiegame.exe";
+    TEST_ASSERT(openmic::KeyController::is_fullscreen_game_candidate(borderless));
+
+    // 4:3 stretched exclusive D3D fullscreen (e.g. CS2) -> true.
+    FullscreenCandidateInfo exclusive_d3d = borderless;
+    exclusive_d3d.client_screen_rect = {0, 0, 1280, 960};
+    exclusive_d3d.d3d_exclusive_fullscreen = true;
+    exclusive_d3d.exe_name = L"cs2.exe";
+    TEST_ASSERT(openmic::KeyController::is_fullscreen_game_candidate(exclusive_d3d));
+
+    // Windows Desktop Progman / WorkerW / explorer.exe -> false even when covering 2560x1440!
+    FullscreenCandidateInfo desktop_progman = borderless;
+    desktop_progman.class_name = L"Progman";
+    desktop_progman.exe_name = L"explorer.exe";
+    TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(desktop_progman));
+
+    FullscreenCandidateInfo desktop_worker = borderless;
+    desktop_worker.class_name = L"WorkerW";
+    desktop_worker.exe_name = L"";
+    TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(desktop_worker));
+
+    // Standard maximized app with normal taskbar (1920x1032 on 1920x1080) -> false.
+    FullscreenCandidateInfo max_normal;
+    max_normal.is_visible = true;
+    max_normal.has_caption = true;
+    max_normal.is_maximized = true;
+    max_normal.client_screen_rect = {0, 32, 1920, 1032};
+    max_normal.monitor_rect = {0, 0, 1920, 1080};
+    max_normal.exe_name = L"someapp.exe";
+    TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(max_normal));
+
+    // Maximized titled app on auto-hide taskbar -> false.
+    FullscreenCandidateInfo max_autohide = max_normal;
+    max_autohide.client_screen_rect = {0, 0, 1920, 1080};
+    TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(max_autohide));
+
+    // F11 fullscreen browsers, Discord, media players, and OpenMic itself -> false.
+    for (const wchar_t* non_game : {L"chrome.exe", L"msedge.exe", L"firefox.exe", L"discord.exe",
+                                    L"vlc.exe", L"code.exe", L"open-mic.exe"}) {
+      FullscreenCandidateInfo app = borderless;
+      app.exe_name = non_game;
+      TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(app));
+    }
+
+    // Windowed game (1280x720 on 1920x1080) -> false.
+    FullscreenCandidateInfo windowed;
+    windowed.is_visible = true;
+    windowed.client_screen_rect = {100, 100, 1380, 820};
+    windowed.monitor_rect = {0, 0, 1920, 1080};
+    windowed.exe_name = L"project8.exe";
+    TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(windowed));
+  }
+
+  // 2. FocusScope::Fullscreen runtime PTT, LShift mute gating, and scope_active transitions.
+  {
+    std::vector<SentKeyEvent> sent;
+    openmic::KeyController keys(
+        [&](uint32_t vk, bool down) {
+          sent.push_back(SentKeyEvent{vk, down});
+        },
+        /*dry_run=*/true);
+
+    bool last_scope = false;
+    std::wstring last_exe;
+    keys.set_callbacks(nullptr, nullptr, [&](bool scope_ok, const std::wstring& exe) {
+      last_scope = scope_ok;
+      last_exe = exe;
+    });
+
+    openmic::AppConfig cfg;
+    cfg.ptt_vk = VK_F13;
+    cfg.mute_vk = VK_LSHIFT;
+    cfg.swallow_mute_key = false;
+    cfg.focus_scope = openmic::FocusScope::Fullscreen;
+    keys.apply_config(cfg);
+
+    // On desktop / windowed app: scope inactive, voice won't transmit, LShift won't toggle mute.
+    keys.set_focused_window_for_test(L"explorer.exe", false);
+    TEST_ASSERT(!keys.is_scope_active());
+    TEST_ASSERT(!keys.is_fullscreen_focused());
+    TEST_ASSERT(!last_scope && last_exe == L"explorer.exe");
+
+    keys.set_voice_active(true);
+    TEST_ASSERT(!keys.is_transmitting());
+    TEST_ASSERT(sent.empty());
+
+    openmic::KeyEventInput shift_down{VK_LSHIFT, true, false, 0, 100};
+    openmic::KeyEventInput shift_up{VK_LSHIFT, false, false, 0, 120};
+    TEST_ASSERT(!keys.handle_key_event(shift_down));
+    TEST_ASSERT(!keys.handle_key_event(shift_up));
+    TEST_ASSERT(!keys.is_muted());
+
+    // Focus any fullscreen/borderless game (even one NOT in target_games!) -> scope active!
+    keys.set_focused_window_for_test(L"helldivers2.exe", true);
+    TEST_ASSERT(keys.is_scope_active());
+    TEST_ASSERT(keys.is_fullscreen_focused());
+    TEST_ASSERT(last_scope && last_exe == L"helldivers2.exe");
+    TEST_ASSERT(keys.is_transmitting());
+    TEST_ASSERT(sent.size() == 1 && sent[0].vk == VK_F13 && sent[0].down);
+
+    // Physical LShift inside the fullscreen game toggles mute ON and releases PTT.
+    TEST_ASSERT(!keys.handle_key_event(shift_down));  // swallow_mute_key == false
+    TEST_ASSERT(keys.is_muted());
+    TEST_ASSERT(!keys.is_transmitting());
+    TEST_ASSERT(sent.size() == 2 && sent[1].vk == VK_F13 && !sent[1].down);
+    TEST_ASSERT(!keys.handle_key_event(shift_up));
+
+    // Alt-tab back to desktop -> scope_active immediately drops to false (HUD hides!).
+    keys.set_focused_window_for_test(L"explorer.exe", false);
+    TEST_ASSERT(!keys.is_scope_active());
+    TEST_ASSERT(!keys.is_fullscreen_focused());
+    TEST_ASSERT(!last_scope && last_exe == L"explorer.exe");
+    // LShift on desktop still does NOT toggle mute.
+    TEST_ASSERT(!keys.handle_key_event(shift_down));
+    TEST_ASSERT(!keys.handle_key_event(shift_up));
+    TEST_ASSERT(keys.is_muted());
+  }
+}
+
 }  // namespace
 
 void run_sound_and_key_tests() {
@@ -513,4 +643,5 @@ void run_sound_and_key_tests() {
   test_key_controller_focus_scope_gates_all_mute_keys();
   test_key_controller_chat_guard_and_cough_mute();
   test_key_controller_capture_and_helpers();
+  test_fullscreen_game_detection_and_scope();
 }

@@ -176,6 +176,7 @@ struct UiViewModel {
   float calibration_progress = 0.0f;
   bool click_rejected = false;
   bool device_connected = false;
+  bool focused_fullscreen = false;
   int bind_countdown_sec = 0;
   int add_game_countdown_sec = 0;
 

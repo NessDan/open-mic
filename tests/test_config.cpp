@@ -29,6 +29,7 @@ void test_defaults_and_clamping() {
   TEST_ASSERT(def.vad_mode == openmic::VadMode::SmartVoice);
   TEST_ASSERT(def.ptt_vk == VK_F13);
   TEST_ASSERT(def.mute_vk == 'V');
+  TEST_ASSERT(def.focus_scope == openmic::FocusScope::Fullscreen);
   TEST_ASSERT(def.target_games.size() == 7);
   TEST_ASSERT(!def.close_to_tray);
 
@@ -190,6 +191,22 @@ void test_utf8_and_ini_round_trip() {
 
   const openmic::AppConfig parsed = openmic::parse_config_ini(ini);
   TEST_ASSERT(parsed == cfg);
+
+  // Fullscreen & TargetGamesOnly focus_scope INI round-trips.
+  {
+    openmic::AppConfig fs_cfg;
+    fs_cfg.focus_scope = openmic::FocusScope::Fullscreen;
+    const std::string fs_ini = openmic::serialize_config_ini(fs_cfg);
+    TEST_ASSERT(fs_ini.find("focus_scope=fullscreen") != std::string::npos);
+    TEST_ASSERT(openmic::parse_config_ini(fs_ini).focus_scope == openmic::FocusScope::Fullscreen);
+
+    openmic::AppConfig tg_cfg;
+    tg_cfg.focus_scope = openmic::FocusScope::TargetGamesOnly;
+    const std::string tg_ini = openmic::serialize_config_ini(tg_cfg);
+    TEST_ASSERT(tg_ini.find("focus_scope=target_games_only") != std::string::npos);
+    TEST_ASSERT(openmic::parse_config_ini(tg_ini).focus_scope ==
+                openmic::FocusScope::TargetGamesOnly);
+  }
 
   // Comments, unknown keys/sections, and out-of-range clamping during parse.
   const std::string noisy_ini =

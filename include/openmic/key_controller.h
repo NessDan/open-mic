@@ -27,6 +27,19 @@ struct KeyEventInput {
   uint64_t now_ms = 0;
 };
 
+struct FullscreenCandidateInfo {
+  bool is_visible = false;
+  bool is_minimized = false;
+  bool is_desktop_or_shell = false;
+  bool has_caption = false;
+  bool is_maximized = false;
+  bool d3d_exclusive_fullscreen = false;
+  RECT client_screen_rect{};
+  RECT monitor_rect{};
+  std::wstring class_name;
+  std::wstring exe_name;
+};
+
 class KeyController {
  public:
   explicit KeyController(SendKeyFn send_key_fn = nullptr, bool dry_run = false);
@@ -51,8 +64,12 @@ class KeyController {
   bool is_cough_muted() const;
   bool is_chat_paused() const;
   bool is_target_focused() const;
+  bool is_fullscreen_focused() const;
+  bool is_scope_active() const;
 
+  void refresh_foreground_window();
   void set_focused_exe_for_test(const std::wstring& exe_name);
+  void set_focused_window_for_test(const std::wstring& exe_name, bool is_fullscreen);
 
   bool handle_key_event(const KeyEventInput& ev);
 
@@ -70,6 +87,7 @@ class KeyController {
 
   static bool exe_matches_target_list(const std::wstring& exe_name,
                                       const std::vector<std::wstring>& targets);
+  static bool is_fullscreen_game_candidate(const FullscreenCandidateInfo& info);
   static void send_os_key(uint32_t vk, bool down);
 
  private:

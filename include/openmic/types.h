@@ -30,6 +30,7 @@ enum class ChannelMode : int {
 enum class FocusScope : int {
   Global = 0,
   TargetGamesOnly = 1,
+  Fullscreen = 2,
 };
 
 enum class HudMode : int {
@@ -66,6 +67,8 @@ struct SharedTelemetry {
   std::atomic<float> calibration_progress{0.0f};
   std::atomic<uint64_t> click_rejected_until_ms{0};
   std::atomic<bool> device_connected{false};
+  std::atomic<bool> scope_active{false};
+  std::atomic<bool> focused_fullscreen{false};
   std::atomic<int> bind_countdown_sec{0};
   std::atomic<int> add_game_countdown_sec{0};
 

@@ -102,20 +102,23 @@ void HudOverlay::destroy() {
   impl_->has_painted = false;
 }
 
-void HudOverlay::update(HudMode mode, HudCorner corner, bool muted, bool transmitting) {
+void HudOverlay::update(HudMode mode, HudCorner corner, bool muted, bool transmitting,
+                        bool scope_active) {
   if (!impl_ || impl_->hwnd == nullptr) return;
 
   bool should_show = false;
-  switch (mode) {
-    case HudMode::Off:
-      should_show = false;
-      break;
-    case HudMode::MutedOnly:
-      should_show = muted;
-      break;
-    case HudMode::Always:
-      should_show = true;
-      break;
+  if (scope_active) {
+    switch (mode) {
+      case HudMode::Off:
+        should_show = false;
+        break;
+      case HudMode::MutedOnly:
+        should_show = muted;
+        break;
+      case HudMode::Always:
+        should_show = true;
+        break;
+    }
   }
 
   if (!should_show) {

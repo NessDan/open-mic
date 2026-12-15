@@ -713,6 +713,7 @@ struct UiRenderer::Impl {
     int cal_progress_milli = 0;
     bool click_rejected = false;
     bool device_connected = false;
+    bool focused_fullscreen = false;
     int bind_countdown_sec = 0;
     int add_game_countdown_sec = 0;
     std::wstring active_device_name;
@@ -964,8 +965,8 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"Enter or Esc so talking doesn't spam text chat."};
     case TooltipTarget::FocusScopeToggle:
       return {L"ACTIVATION FOCUS SCOPE",
-              L"Target Games Only restricts both auto-PTT and your physical Mute key to listed "
-              L"games, so typing in other apps never triggers mute."};
+              L"Fullscreen auto-detects fullscreen & borderless games (ignoring desktop, browsers, "
+              L"and Discord). Target Games uses your .exe list; Global runs everywhere."};
     case TooltipTarget::AddFocusedGameBtn:
       return {L"+ ADD FOCUSED GAME (3s)",
               L"Click, then alt-tab into your game within 3 seconds to add its .exe to Target "
@@ -984,8 +985,8 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"default to keep callouts clean."};
     case TooltipTarget::HudModeCycleBtn:
       return {L"IN-GAME CORNER HUD PILL",
-              L"Click-through status pill over borderless games. Muted Only keeps your screen "
-              L"clear unless your mic is muted."};
+              L"Click-through status pill over games (automatically hidden on Windows desktop "
+              L"unless Focus Scope is Global). Muted Only keeps your screen clear until muted."};
     case TooltipTarget::HudCornerCycleBtn:
       return {L"HUD OVERLAY POSITION",
               L"Cycles which screen corner displays the click-through status pill to stay clear of "
@@ -1031,10 +1032,9 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"Live volume bar with white peak-hold marker and vertical ticks showing your Open "
               L"and Close gate thresholds."};
     case TooltipTarget::ActiveTargetsBox:
-      return {L"CONFIGURED TARGET GAMES",
-              L"Executables allowed to receive Push-to-Talk in Target Games mode (Deadlock, CS2, "
-              L"Overwatch, Valorant, Apex). Right-click removes the last added game or resets "
-              L"defaults."};
+      return {L"ACTIVE GAME FOCUS MONITOR",
+              L"Shows live Fullscreen auto-detection status or your Target Games .exe allowlist. "
+              L"Right-click removes the last added game or resets defaults."};
     case TooltipTarget::None:
       break;
   }
@@ -1087,6 +1087,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                      : 0;
   chrome_key.click_rejected = vm.click_rejected;
   chrome_key.device_connected = vm.device_connected;
+  chrome_key.focused_fullscreen = vm.focused_fullscreen;
   chrome_key.bind_countdown_sec = vm.bind_countdown_sec;
   chrome_key.add_game_countdown_sec = vm.add_game_countdown_sec;
   chrome_key.active_device_name = vm.active_device_name;
@@ -1181,6 +1182,13 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     Color scope_ink = kInkSecondary;
     if (vm.config.focus_scope == FocusScope::Global) {
       scope_line = L"SCOPE: GLOBAL";
+    } else if (vm.config.focus_scope == FocusScope::Fullscreen) {
+      if (vm.focused_fullscreen && !vm.focused_exe_name.empty()) {
+        scope_line = L"FULLSCREEN: " + vm.focused_exe_name;
+        scope_ink = rgb(0xB8, 0xB8, 0xB2);
+      } else {
+        scope_line = L"SCOPE: FULLSCREEN ONLY";
+      }
     } else if (!vm.focused_exe_name.empty()) {
       scope_line = L"TARGET: " + vm.focused_exe_name;
       scope_ink = rgb(0xB8, 0xB8, 0xB2);
@@ -1540,25 +1548,31 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     draw_toggle_btn(ControlId::ChatGuardToggle, srect(515.0f, 523.0f, 137.0f, 40.0f), L"CHAT GUARD",
                     vm.config.chat_guard_enter);
 
-    // Row 3: FOCUS SCOPE, + ADD GAME (3s), Target List Preview.
+    // Row 3: FOCUS SCOPE, + ADD GAME (3s), Target List / Fullscreen Status Preview.
     const RectF scope_btn = srect(28.0f, 571.0f, 166.0f, 43.0f);
     emit_hit(ControlId::FocusScopeToggle, scope_btn);
     {
-      const bool targeted = (vm.config.focus_scope == FocusScope::TargetGamesOnly);
+      const bool scoped = (vm.config.focus_scope != FocusScope::Global);
+      const wchar_t* scope_btn_label = L"GLOBAL";
+      if (vm.config.focus_scope == FocusScope::Fullscreen) {
+        scope_btn_label = L"FULLSCREEN";
+      } else if (vm.config.focus_scope == FocusScope::TargetGamesOnly) {
+        scope_btn_label = L"TARGET GAMES";
+      }
       draw_rounded_rect(chrome, scope_btn, sx(4.0f), fill_for(ControlId::FocusScopeToggle),
                         border_for(ControlId::FocusScopeToggle,
-                                   targeted ? rgb(0x23, 0x5A, 0x3A) : rgb(0x5C, 0x45, 0x1A)),
+                                   scoped ? rgb(0x23, 0x5A, 0x3A) : rgb(0x5C, 0x45, 0x1A)),
                         sx(1.0f));
       draw_text_gdi(
           chrome.dc, impl_->f_micro, kInkSecondary,
           {scope_btn.x + sx(10.0f), scope_btn.y + sx(5.0f), scope_btn.w - sx(20.0f), sx(13.0f)},
           L"FOCUS SCOPE", DT_LEFT | DT_VCENTER);
       draw_led_dot(chrome, scope_btn.x + sx(15.0f), scope_btn.y + sx(29.5f), sx(3.5f),
-                   targeted ? kAccentLive : kAccentAmber, true);
+                   scoped ? kAccentLive : kAccentAmber, true);
       draw_text_gdi(
           chrome.dc, impl_->f_label_bold, kInkPrimary,
           {scope_btn.x + sx(25.0f), scope_btn.y + sx(20.5f), scope_btn.w - sx(32.0f), sx(18.0f)},
-          targeted ? L"TARGET GAMES" : L"GLOBAL", DT_LEFT | DT_VCENTER);
+          scope_btn_label, DT_LEFT | DT_VCENTER);
     }
 
     {
@@ -1572,43 +1586,74 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
 
     const RectF target_box = srect(366.0f, 571.0f, 286.0f, 43.0f);
     emit_tooltip(TooltipTarget::ActiveTargetsBox, target_box);
+    const bool fullscreen_matched = (vm.config.focus_scope == FocusScope::Fullscreen) &&
+                                    vm.focused_fullscreen && !vm.focused_exe_name.empty();
     const bool target_matched =
         (vm.config.focus_scope == FocusScope::TargetGamesOnly) && !vm.focused_exe_name.empty() &&
         KeyController::exe_matches_target_list(vm.focused_exe_name, vm.config.target_games);
+    const bool box_matched = fullscreen_matched || target_matched;
     draw_rounded_rect(chrome, target_box, sx(4.0f), kRecessedBg,
-                      target_matched ? rgb(0x23, 0x5A, 0x3A) : kBorderSubtle, sx(1.0f));
+                      box_matched ? rgb(0x23, 0x5A, 0x3A) : kBorderSubtle, sx(1.0f));
     {
-      if (target_matched) {
-        draw_led_dot(chrome, target_box.x + sx(14.0f), target_box.y + sx(12.0f), sx(3.0f),
-                     kAccentLive, true);
-        const std::wstring matched_hdr = L"ACTIVE TARGET: " + vm.focused_exe_name + L" (MATCHED)";
-        draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kAccentLive,
-                      {target_box.x + sx(22.0f), target_box.y + sx(5.0f), target_box.w - sx(32.0f),
-                       sx(14.0f)},
-                      matched_hdr, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-      } else {
-        wchar_t hdr[48]{};
-        if (vm.config.focus_scope == FocusScope::Global) {
-          std::swprintf(hdr, 48, L"ALL WINDOWS ACTIVE (%zu SAVED)", vm.config.target_games.size());
+      if (vm.config.focus_scope == FocusScope::Fullscreen) {
+        if (fullscreen_matched) {
+          draw_led_dot(chrome, target_box.x + sx(14.0f), target_box.y + sx(12.0f), sx(3.0f),
+                       kAccentLive, true);
+          const std::wstring fs_hdr = L"FULLSCREEN ACTIVE: " + vm.focused_exe_name;
+          draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kAccentLive,
+                        {target_box.x + sx(22.0f), target_box.y + sx(5.0f),
+                         target_box.w - sx(32.0f), sx(14.0f)},
+                        fs_hdr, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+          draw_text_gdi(chrome.dc, impl_->f_mono_small, rgb(0xBE, 0xBE, 0xB8),
+                        {target_box.x + sx(10.0f), target_box.y + sx(20.0f),
+                         target_box.w - sx(20.0f), sx(18.0f)},
+                        L"Auto-detected fullscreen / borderless app",
+                        DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         } else {
-          std::swprintf(hdr, 48, L"ACTIVE TARGETS (%zu)", vm.config.target_games.size());
+          draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kInkSecondary,
+                        {target_box.x + sx(10.0f), target_box.y + sx(5.0f),
+                         target_box.w - sx(20.0f), sx(14.0f)},
+                        L"FULLSCREEN AUTO-DETECT ARMED", DT_LEFT | DT_VCENTER);
+          draw_text_gdi(chrome.dc, impl_->f_mono_small, rgb(0xBE, 0xBE, 0xB8),
+                        {target_box.x + sx(10.0f), target_box.y + sx(20.0f),
+                         target_box.w - sx(20.0f), sx(18.0f)},
+                        L"HUD & mic hidden on Windows desktop",
+                        DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         }
-        draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kInkSecondary,
-                      {target_box.x + sx(10.0f), target_box.y + sx(5.0f), target_box.w - sx(20.0f),
-                       sx(14.0f)},
-                      hdr, DT_LEFT | DT_VCENTER);
-      }
+      } else {
+        if (target_matched) {
+          draw_led_dot(chrome, target_box.x + sx(14.0f), target_box.y + sx(12.0f), sx(3.0f),
+                       kAccentLive, true);
+          const std::wstring matched_hdr = L"ACTIVE TARGET: " + vm.focused_exe_name + L" (MATCHED)";
+          draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kAccentLive,
+                        {target_box.x + sx(22.0f), target_box.y + sx(5.0f),
+                         target_box.w - sx(32.0f), sx(14.0f)},
+                        matched_hdr, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
+        } else {
+          wchar_t hdr[48]{};
+          if (vm.config.focus_scope == FocusScope::Global) {
+            std::swprintf(hdr, 48, L"ALL WINDOWS ACTIVE (%zu SAVED)",
+                          vm.config.target_games.size());
+          } else {
+            std::swprintf(hdr, 48, L"ACTIVE TARGETS (%zu)", vm.config.target_games.size());
+          }
+          draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kInkSecondary,
+                        {target_box.x + sx(10.0f), target_box.y + sx(5.0f),
+                         target_box.w - sx(20.0f), sx(14.0f)},
+                        hdr, DT_LEFT | DT_VCENTER);
+        }
 
-      std::wstring joined;
-      for (size_t i = 0; i < vm.config.target_games.size(); ++i) {
-        if (i > 0) joined += L", ";
-        joined += vm.config.target_games[i];
+        std::wstring joined;
+        for (size_t i = 0; i < vm.config.target_games.size(); ++i) {
+          if (i > 0) joined += L", ";
+          joined += vm.config.target_games[i];
+        }
+        if (joined.empty()) joined = L"(none configured)";
+        draw_text_gdi(chrome.dc, impl_->f_mono_small, rgb(0xBE, 0xBE, 0xB8),
+                      {target_box.x + sx(10.0f), target_box.y + sx(20.0f), target_box.w - sx(20.0f),
+                       sx(18.0f)},
+                      joined, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
       }
-      if (joined.empty()) joined = L"(none configured)";
-      draw_text_gdi(
-          chrome.dc, impl_->f_mono_small, rgb(0xBE, 0xBE, 0xB8),
-          {target_box.x + sx(10.0f), target_box.y + sx(20.0f), target_box.w - sx(20.0f), sx(18.0f)},
-          joined, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
     // --------------------------------------------------------------------------

@@ -288,6 +288,7 @@ struct AppWindow::Impl {
     int cal_progress_milli = 0;
     bool click_rejected = false;
     bool device_connected = false;
+    bool focused_fullscreen = false;
     int bind_countdown_sec = 0;
     int add_game_countdown_sec = 0;
     int tooltip_alpha_milli = 0;
@@ -307,6 +308,7 @@ struct AppWindow::Impl {
              cough_muted == o.cough_muted && chat_paused == o.chat_paused &&
              calibrating == o.calibrating && cal_progress_milli == o.cal_progress_milli &&
              click_rejected == o.click_rejected && device_connected == o.device_connected &&
+             focused_fullscreen == o.focused_fullscreen &&
              bind_countdown_sec == o.bind_countdown_sec &&
              add_game_countdown_sec == o.add_game_countdown_sec &&
              tooltip_alpha_milli == o.tooltip_alpha_milli && hovered_control == o.hovered_control &&
@@ -487,6 +489,7 @@ struct AppWindow::Impl {
       vm.click_rejected =
           now_ms < telemetry->click_rejected_until_ms.load(std::memory_order_relaxed);
       vm.device_connected = telemetry->device_connected.load(std::memory_order_relaxed);
+      vm.focused_fullscreen = telemetry->focused_fullscreen.load(std::memory_order_relaxed);
       vm.bind_countdown_sec = telemetry->bind_countdown_sec.load(std::memory_order_relaxed);
       vm.add_game_countdown_sec = telemetry->add_game_countdown_sec.load(std::memory_order_relaxed);
       vm.waveform_write_idx = telemetry->waveform_write_idx.load(std::memory_order_acquire) %
@@ -531,6 +534,7 @@ struct AppWindow::Impl {
                        : 0;
     digest.click_rejected = vm.click_rejected;
     digest.device_connected = vm.device_connected;
+    digest.focused_fullscreen = vm.focused_fullscreen;
     digest.bind_countdown_sec = vm.bind_countdown_sec;
     digest.add_game_countdown_sec = vm.add_game_countdown_sec;
     digest.tooltip_alpha_milli = static_cast<int>(std::lround(tip_opacity * 1000.0f));
@@ -819,9 +823,17 @@ struct AppWindow::Impl {
       }
       case ControlId::FocusScopeToggle: {
         AppConfig cfg = snapshot_config();
-        cfg.focus_scope = (cfg.focus_scope == FocusScope::TargetGamesOnly)
-                              ? FocusScope::Global
-                              : FocusScope::TargetGamesOnly;
+        switch (cfg.focus_scope) {
+          case FocusScope::Fullscreen:
+            cfg.focus_scope = FocusScope::TargetGamesOnly;
+            break;
+          case FocusScope::TargetGamesOnly:
+            cfg.focus_scope = FocusScope::Global;
+            break;
+          case FocusScope::Global:
+            cfg.focus_scope = FocusScope::Fullscreen;
+            break;
+        }
         commit_config(cfg);
         break;
       }
@@ -906,10 +918,15 @@ struct AppWindow::Impl {
     AppendMenuW(menu, MF_STRING, kCmdToggleMute, muted ? L"Unmute" : L"Mute");
     AppendMenuW(menu, MF_STRING | (cfg.vad_mode == VadMode::SmartVoice ? MF_CHECKED : MF_UNCHECKED),
                 kCmdToggleVad, L"Smart Voice VAD");
-    AppendMenuW(
-        menu,
-        MF_STRING | (cfg.focus_scope == FocusScope::TargetGamesOnly ? MF_CHECKED : MF_UNCHECKED),
-        kCmdToggleScope, L"Target Games Only");
+    const wchar_t* scope_label = L"Scope: Fullscreen Games";
+    if (cfg.focus_scope == FocusScope::TargetGamesOnly) {
+      scope_label = L"Scope: Target Games List";
+    } else if (cfg.focus_scope == FocusScope::Global) {
+      scope_label = L"Scope: Global";
+    }
+    AppendMenuW(menu,
+                MF_STRING | (cfg.focus_scope != FocusScope::Global ? MF_CHECKED : MF_UNCHECKED),
+                kCmdToggleScope, scope_label);
 
     const wchar_t* hud_label = L"HUD: Muted Only";
     if (cfg.hud_mode == HudMode::Always) {
