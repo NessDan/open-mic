@@ -10,6 +10,7 @@
 
 #include <audioclient.h>
 #include <avrt.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 
 #include <algorithm>
@@ -301,7 +302,7 @@ bool inspect_mix_format(const WAVEFORMATEX* wf, RenderFormatInfo& out) {
 // ============================================================================
 
 bool CueStreamMixer::trigger(CueType cue, const float* stereo_interleaved, size_t frame_count,
-                             bool stream_was_cold) {
+                             bool stream_was_cold, bool endpoint_already_active) {
   if (stereo_interleaved == nullptr || frame_count == 0) {
     return false;
   }
@@ -319,7 +320,7 @@ bool CueStreamMixer::trigger(CueType cue, const float* stereo_interleaved, size_
   active_ = true;
 
   if (stream_was_cold) {
-    primer_remaining_ = kColdPrimerFrames;
+    primer_remaining_ = endpoint_already_active ? kActiveEndpointPrimerFrames : kColdPrimerFrames;
     primer_pos_ = 0;
     xfade_remaining_ = 0;
     xfade_total_ = 0;
@@ -337,6 +338,20 @@ bool CueStreamMixer::trigger(CueType cue, const float* stereo_interleaved, size_
   return true;
 }
 
+void CueStreamMixer::set_keep_warm(bool keep_warm) {
+  keep_warm_ = keep_warm;
+  if (keep_warm_) {
+    active_ = true;
+    if (warm_hold_remaining_ < kWarmHoldFrames) {
+      warm_hold_remaining_ = kWarmHoldFrames;
+    }
+  } else {
+    if (active_ && primer_remaining_ == 0 && cue_cursor_ >= cue_frames_) {
+      warm_hold_remaining_ = std::min<size_t>(warm_hold_remaining_, kTailZeroDrainFrames + 960u);
+    }
+  }
+}
+
 bool CueStreamMixer::is_playing_primary_cue() const {
   return active_ && active_is_primary_ && (primer_remaining_ > 0 || cue_cursor_ < cue_frames_);
 }
@@ -347,6 +362,7 @@ void CueStreamMixer::reset() {
   cue_cursor_ = 0;
   active_is_primary_ = false;
   active_ = false;
+  keep_warm_ = false;
   primer_remaining_ = 0;
   primer_pos_ = 0;
   xfade_remaining_ = 0;
@@ -366,10 +382,10 @@ bool CueStreamMixer::render(float* out_stereo, size_t frame_count) {
 
   constexpr size_t kPrimerFadeFrames = 48;  // 1 ms smooth envelope
   constexpr size_t kKeepAliveFadeOutFrames = 480;
-  constexpr double kPrimerFreqHz = 30.0;
-  constexpr double kPrimerAmp = 1.5e-4;  // -76 dBFS sub-audible wake carrier
-  constexpr double kKeepAliveFreqHz = 25.0;
-  constexpr double kKeepAliveAmp = 6.0e-5;  // -84 dBFS sub-audible warm-hold carrier
+  constexpr double kPrimerFreqHz = 20.0;
+  constexpr double kPrimerAmp = 2.5e-4;  // -72 dBFS sub-audible wake carrier
+  constexpr double kKeepAliveFreqHz = 18.0;
+  constexpr double kKeepAliveAmp = 1.5e-4;  // -76.5 dBFS sub-audible warm-hold carrier
 
   for (size_t i = 0; i < frame_count; ++i) {
     float out_l = 0.0f;
@@ -408,13 +424,16 @@ bool CueStreamMixer::render(float* out_stereo, size_t frame_count) {
       }
     } else if (warm_hold_remaining_ > 0) {
       active_is_primary_ = false;
+      if (keep_warm_) {
+        warm_hold_remaining_ = kWarmHoldFrames;
+      }
       if (warm_hold_remaining_ > kTailZeroDrainFrames) {
         const size_t until_drain = warm_hold_remaining_ - kTailZeroDrainFrames;
         double env = 1.0;
         if (warm_hold_pos_ < kPrimerFadeFrames) {
           env =
               0.5 * (1.0 - std::cos(kPi * static_cast<double>(warm_hold_pos_) / kPrimerFadeFrames));
-        } else if (until_drain <= kKeepAliveFadeOutFrames) {
+        } else if (!keep_warm_ && until_drain <= kKeepAliveFadeOutFrames) {
           env = 0.5 * (1.0 - std::cos(kPi * static_cast<double>(until_drain - 1) /
                                       kKeepAliveFadeOutFrames));
         }
@@ -428,9 +447,11 @@ bool CueStreamMixer::render(float* out_stereo, size_t frame_count) {
         out_l = 0.0f;
         out_r = 0.0f;
       }
-      --warm_hold_remaining_;
-      if (warm_hold_remaining_ == 0) {
-        active_ = false;
+      if (!keep_warm_) {
+        --warm_hold_remaining_;
+        if (warm_hold_remaining_ == 0) {
+          active_ = false;
+        }
       }
     } else {
       active_ = false;
@@ -457,8 +478,9 @@ struct SoundPlayer::Impl {
   std::array<std::vector<uint8_t>, kCueCount> buffers;
   std::array<std::vector<float>, kCueCount> float_cues;
 
-  // Pending trigger handoff to render thread.
+  // Pending trigger & Studio keep-warm handoff to render thread.
   bool has_pending_cue = false;
+  bool keep_warm = false;
   CueType pending_cue = CueType::Unmute;
   std::vector<float> pending_samples;
 
@@ -516,6 +538,7 @@ struct SoundPlayer::Impl {
     IMMDevice* device = nullptr;
     IAudioClient* audio_client = nullptr;
     IAudioRenderClient* render_client = nullptr;
+    IAudioMeterInformation* endpoint_meter = nullptr;
     UINT32 buffer_frames = 0;
     RenderFormatInfo fmt_info{};
     bool stream_started = false;
@@ -531,6 +554,10 @@ struct SoundPlayer::Impl {
       }
       stream_started = false;
       buffer_frames = 0;
+      if (endpoint_meter != nullptr) {
+        endpoint_meter->Release();
+        endpoint_meter = nullptr;
+      }
       if (render_client != nullptr) {
         render_client->Release();
         render_client = nullptr;
@@ -616,6 +643,12 @@ struct SoundPlayer::Impl {
       if (FAILED(hr) || render_client == nullptr) {
         release_client();
         return false;
+      }
+      // Best-effort peak meter activation to distinguish an already-active DAC (in-game)
+      // from a cold/D3-sleeping endpoint (silent desktop).
+      if (FAILED(device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr,
+                                  reinterpret_cast<void**>(&endpoint_meter)))) {
+        endpoint_meter = nullptr;
       }
       return true;
     };
@@ -721,6 +754,22 @@ struct SoundPlayer::Impl {
       return !out_samples.empty();
     };
 
+    auto read_keep_warm = [&]() -> bool {
+      std::lock_guard<std::mutex> lock(mutex);
+      return keep_warm;
+    };
+
+    auto is_endpoint_already_playing = [&]() -> bool {
+      if (endpoint_meter == nullptr) {
+        return false;
+      }
+      float peak = 0.0f;
+      if (SUCCEEDED(endpoint_meter->GetPeakValue(&peak))) {
+        return peak > 1.0e-5f;
+      }
+      return false;
+    };
+
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                    __uuidof(IMMDeviceEnumerator),
                                    reinterpret_cast<void**>(&enumerator))) &&
@@ -732,6 +781,15 @@ struct SoundPlayer::Impl {
       open_client();
     }
 
+    auto start_stream_once = [&]() -> HRESULT {
+      bool keep = true;
+      HRESULT hr = pump_frames(buffer_frames, keep);
+      if (SUCCEEDED(hr)) {
+        hr = audio_client->Start();
+      }
+      return hr;
+    };
+
     std::vector<float> trigger_samples;
     for (;;) {
       if (!stream_started) {
@@ -742,39 +800,46 @@ struct SoundPlayer::Impl {
         }
         if (w == WAIT_OBJECT_0 + 2) {
           open_client();
-          continue;
-        }
-        if (w != WAIT_OBJECT_0 + 1) {
+          if (!read_keep_warm()) {
+            continue;
+          }
+        } else if (w != WAIT_OBJECT_0 + 1) {
           break;
         }
 
+        const bool want_warm = read_keep_warm();
         CueType cue = CueType::Unmute;
-        if (!consume_pending_cue(cue, trigger_samples)) {
+        const bool have_cue = consume_pending_cue(cue, trigger_samples);
+        if (!have_cue && !want_warm) {
+          mixer.set_keep_warm(false);
           continue;
         }
         if (audio_client == nullptr && !open_client()) {
           continue;
         }
 
-        if (!mixer.trigger(cue, trigger_samples.data(), trigger_samples.size() / 2u,
-                           /*stream_was_cold=*/true)) {
-          continue;
-        }
-
-        auto start_stream_once = [&]() -> HRESULT {
-          bool keep = true;
-          HRESULT hr = pump_frames(buffer_frames, keep);
-          if (SUCCEEDED(hr)) {
-            hr = audio_client->Start();
+        mixer.set_keep_warm(want_warm);
+        bool endpoint_active = false;
+        if (have_cue) {
+          endpoint_active = is_endpoint_already_playing();
+          if (!mixer.trigger(cue, trigger_samples.data(), trigger_samples.size() / 2u,
+                             /*stream_was_cold=*/true, endpoint_active)) {
+            if (!want_warm) {
+              continue;
+            }
           }
-          return hr;
-        };
+        }
 
         HRESULT hr = start_stream_once();
         if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
           if (open_client()) {
-            mixer.trigger(cue, trigger_samples.data(), trigger_samples.size() / 2u,
-                          /*stream_was_cold=*/true);
+            mixer.reset();
+            mixer.set_keep_warm(want_warm);
+            if (have_cue) {
+              endpoint_active = is_endpoint_already_playing();
+              mixer.trigger(cue, trigger_samples.data(), trigger_samples.size() / 2u,
+                            /*stream_was_cold=*/true, endpoint_active);
+            }
             hr = start_stream_once();
           }
         }
@@ -790,16 +855,18 @@ struct SoundPlayer::Impl {
           break;
         }
         if (w == WAIT_OBJECT_0 + 2) {
+          const bool want_warm = read_keep_warm();
+          mixer.set_keep_warm(want_warm);
           const bool was_active = mixer.is_active();
           if (open_client() && was_active) {
-            bool keep = true;
-            if (SUCCEEDED(pump_frames(buffer_frames, keep)) && SUCCEEDED(audio_client->Start())) {
+            if (SUCCEEDED(start_stream_once())) {
               stream_started = true;
             }
           }
           continue;
         }
         if (w == WAIT_OBJECT_0 + 1) {
+          mixer.set_keep_warm(read_keep_warm());
           CueType cue = CueType::Unmute;
           if (consume_pending_cue(cue, trigger_samples)) {
             mixer.trigger(cue, trigger_samples.data(), trigger_samples.size() / 2u,
@@ -914,6 +981,25 @@ void SoundPlayer::configure(int volume_pct, bool ptt_click_enabled,
   impl_->ptt_click_enabled = ptt_click_enabled;
   impl_->buffers = std::move(next_buffers);
   impl_->float_cues = std::move(next_floats);
+}
+
+void SoundPlayer::set_keep_warm(bool keep_warm) {
+  HANDLE wake = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->keep_warm == keep_warm) {
+      return;
+    }
+    impl_->keep_warm = keep_warm;
+    if (impl_->dry_run) {
+      return;
+    }
+    wake = impl_->wake_event;
+  }
+
+  if (wake != nullptr) {
+    SetEvent(wake);
+  }
 }
 
 void SoundPlayer::play(CueType cue) {

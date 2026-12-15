@@ -1031,6 +1031,7 @@ struct AppRuntime {
     key_controller.stop_hooks();
     g_live_key_controller.store(nullptr, std::memory_order_release);
 
+    sound_player.set_keep_warm(false);
     hud_overlay.destroy();
     app_window.destroy();
 
@@ -1163,6 +1164,9 @@ int run_gui(HINSTANCE hinst, bool cli_minimized) {
         });
   };
   callbacks.on_cycle_device = [rt = runtime.get()]() { rt->cycle_audio_device_on_ui_thread(); };
+  callbacks.on_studio_visibility_changed = [rt = runtime.get()](bool vis) {
+    rt->sound_player.set_keep_warm(vis);
+  };
   callbacks.on_quit = [rt = runtime.get()]() { rt->post_dispatch(kMsgQuitApp); };
 
   const bool start_minimized = cli_minimized || runtime->config.start_minimized;

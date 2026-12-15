@@ -164,6 +164,10 @@ bool is_excluded_non_game_exe(std::wstring_view exe_path_or_name) {
       L"shellexperiencehost.exe",
       L"lockapp.exe",
       L"textinputhost.exe",
+      L"applicationframehost.exe",
+      L"systemsettings.exe",
+      L"gamebar.exe",
+      L"gamebarftserver.exe",
       L"widgets.exe",
       L"snippingtool.exe",
       L"screenclippinghost.exe",
@@ -186,8 +190,20 @@ bool is_excluded_non_game_exe(std::wstring_view exe_path_or_name) {
       L"mpv.exe",
       L"mpc-hc64.exe",
       L"obs64.exe",
+      L"steam.exe",
+      L"steamwebhelper.exe",
+      L"epicgameslauncher.exe",
+      L"battle.net.exe",
+      L"riotclientux.exe",
+      L"nvidia overlay.exe",
+      L"nvidia share.exe",
       L"code.exe",
       L"cursor.exe",
+      L"antigravity.exe",
+      L"windsurf.exe",
+      L"zed.exe",
+      L"sublime_text.exe",
+      L"notepad++.exe",
       L"devenv.exe",
       L"windowsterminal.exe",
       L"powershell.exe",
@@ -1501,7 +1517,7 @@ bool KeyController::is_fullscreen_game_candidate(const FullscreenCandidateInfo& 
     return false;
   }
 
-  if (info.d3d_exclusive_fullscreen) {
+  if (info.d3d_exclusive_fullscreen && !info.has_caption) {
     return true;
   }
 

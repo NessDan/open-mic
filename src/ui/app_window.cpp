@@ -961,6 +961,9 @@ struct AppWindow::Impl {
         std::max(1, static_cast<int>(std::lround(UiRenderer::kLogicalHeight * dpi_scale)));
     surface.create(phys_w, phys_h);
     visible = true;
+    if (callbacks.on_studio_visibility_changed) {
+      callbacks.on_studio_visibility_changed(true);
+    }
     render_frame();
     SetTimer(hwnd, kTimerUiRefresh, kRefreshIntervalMs, nullptr);
     ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
@@ -972,6 +975,9 @@ struct AppWindow::Impl {
     KillTimer(hwnd, kTimerUiRefresh);
     ShowWindow(hwnd, SW_HIDE);
     visible = false;
+    if (callbacks.on_studio_visibility_changed) {
+      callbacks.on_studio_visibility_changed(false);
+    }
     hovered_control = ControlId::None;
     active_drag_control = ControlId::None;
     hovered_tooltip = TooltipTarget::None;
@@ -1475,7 +1481,12 @@ void AppWindow::destroy() {
   impl_->tooltip_regions.clear();
   impl_->renderer.release_caches();
   impl_->free_icons();
-  impl_->visible = false;
+  if (impl_->visible) {
+    impl_->visible = false;
+    if (impl_->callbacks.on_studio_visibility_changed) {
+      impl_->callbacks.on_studio_visibility_changed(false);
+    }
+  }
   impl_->telemetry = nullptr;
 }
 

@@ -96,10 +96,12 @@ void test_cue_stream_mixer_cold_primer_warm_crossfade_and_idle_stop() {
   TEST_ASSERT(mute_frames > 7500);    // ~172 ms @ 48 kHz
   TEST_ASSERT(ptt_frames > 500);
 
-  // 1. Cold trigger prepends exact 65 ms hardware-wake primer, then outputs 100% of cue samples.
+  // 1. Cold trigger prepends exact 200 ms hardware-wake primer, then outputs 100% of cue samples.
   openmic::CueStreamMixer mixer;
+  TEST_ASSERT(openmic::CueStreamMixer::kColdPrimerFrames == 9600u);
+  TEST_ASSERT(openmic::CueStreamMixer::kActiveEndpointPrimerFrames == 720u);
   TEST_ASSERT(mixer.trigger(openmic::CueType::Unmute, unmute_pcm.data(), unmute_frames,
-                            /*stream_was_cold=*/true));
+                            /*stream_was_cold=*/true, /*endpoint_already_active=*/false));
   TEST_ASSERT(mixer.is_active());
   TEST_ASSERT(mixer.is_playing_primary_cue());
 
@@ -120,6 +122,26 @@ void test_cue_stream_mixer_cold_primer_warm_crossfade_and_idle_stop() {
     max_diff = std::max(max_diff, std::fabs(static_cast<double>(cue_out[i] - unmute_pcm[i])));
   }
   TEST_ASSERT_MSG(max_diff < 1e-6, "Cold cue must play 100% of chime samples after primer");
+
+  // 1b. Cold trigger when endpoint is already active (e.g. game audio running) uses 15 ms primer.
+  {
+    openmic::CueStreamMixer active_ep_mixer;
+    TEST_ASSERT(active_ep_mixer.trigger(openmic::CueType::Mute, mute_pcm.data(), mute_frames,
+                                        /*stream_was_cold=*/true,
+                                        /*endpoint_already_active=*/true));
+    std::vector<float> fast_primer(openmic::CueStreamMixer::kActiveEndpointPrimerFrames * 2u, 0.0f);
+    TEST_ASSERT(active_ep_mixer.render(fast_primer.data(),
+                                       openmic::CueStreamMixer::kActiveEndpointPrimerFrames));
+    std::vector<float> fast_cue_out(mute_frames * 2u, 0.0f);
+    TEST_ASSERT(active_ep_mixer.render(fast_cue_out.data(), mute_frames));
+    double fast_diff = 0.0;
+    for (size_t i = 0; i < fast_cue_out.size(); ++i) {
+      fast_diff =
+          std::max(fast_diff, std::fabs(static_cast<double>(fast_cue_out[i] - mute_pcm[i])));
+    }
+    TEST_ASSERT_MSG(fast_diff < 1e-6,
+                    "Active-endpoint trigger must play 100% of chime after 15 ms primer");
+  }
 
   // 2. Warm trigger (quick succession) starts cue immediately at frame 0 with click-free crossfade.
   TEST_ASSERT(mixer.trigger(openmic::CueType::Mute, mute_pcm.data(), mute_frames,
@@ -157,6 +179,54 @@ void test_cue_stream_mixer_cold_primer_warm_crossfade_and_idle_stop() {
   // Final drained samples must be exact 0.0f so hardware stops silently.
   for (size_t i = block.size() - 256; i < block.size(); ++i) {
     TEST_ASSERT(block[i] == 0.0f);
+  }
+
+  // 4. Studio keep-warm mode: activates idle keep-alive indefinitely (> 7.0 s), plays Test Cue
+  // at frame 0 with zero cold primer, and drains to 0.0f promptly (<= 500 ms) once turned off.
+  {
+    openmic::CueStreamMixer warm_mixer;
+    warm_mixer.set_keep_warm(true);
+    TEST_ASSERT(warm_mixer.is_keep_warm());
+    TEST_ASSERT(warm_mixer.is_active());
+
+    for (int i = 0; i < 75; ++i) {
+      TEST_ASSERT(warm_mixer.render(block.data(), 4800));
+    }
+    TEST_ASSERT(warm_mixer.is_active());
+
+    TEST_ASSERT(warm_mixer.trigger(openmic::CueType::Mute, mute_pcm.data(), mute_frames,
+                                   /*stream_was_cold=*/false));
+    std::vector<float> warm_cue(mute_frames * 2u, 0.0f);
+    TEST_ASSERT(warm_mixer.render(warm_cue.data(), mute_frames));
+    // After the 2.5 ms crossfade, remaining cue samples must match mute_pcm identically.
+    double tail_diff = 0.0;
+    const size_t xfade_end = openmic::CueStreamMixer::kCrossfadeFrames * 2u;
+    for (size_t i = xfade_end; i < warm_cue.size(); ++i) {
+      tail_diff = std::max(tail_diff, std::fabs(static_cast<double>(warm_cue[i] - mute_pcm[i])));
+    }
+    TEST_ASSERT_MSG(tail_diff < 1e-6,
+                    "Warm-kept Studio Test Cue must start immediately at frame 0");
+
+    // Closing / minimizing Studio disables keep_warm -> drains to 0.0f within <= 500 ms.
+    warm_mixer.set_keep_warm(false);
+    TEST_ASSERT(!warm_mixer.is_keep_warm());
+    bool still_running = true;
+    int drain_blocks = 0;
+    while (still_running && drain_blocks < 10) {
+      still_running = warm_mixer.render(block.data(), 4800);
+      ++drain_blocks;
+    }
+    TEST_ASSERT_MSG(!still_running && drain_blocks <= 5,
+                    "Disabling keep-warm must drain and stop within <= 500 ms");
+    for (size_t i = block.size() - 256; i < block.size(); ++i) {
+      TEST_ASSERT(block[i] == 0.0f);
+    }
+
+    // Dry-run SoundPlayer set_keep_warm must remain completely silent / safe.
+    openmic::SoundPlayer dry_player(/*dry_run=*/true);
+    dry_player.set_keep_warm(true);
+    dry_player.play(openmic::CueType::Mute);
+    dry_player.set_keep_warm(false);
   }
 }
 
@@ -550,13 +620,24 @@ void test_fullscreen_game_detection_and_scope() {
     max_autohide.client_screen_rect = {0, 0, 1920, 1080};
     TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(max_autohide));
 
-    // F11 fullscreen browsers, Discord, media players, and OpenMic itself -> false.
-    for (const wchar_t* non_game : {L"chrome.exe", L"msedge.exe", L"firefox.exe", L"discord.exe",
-                                    L"vlc.exe", L"code.exe", L"open-mic.exe"}) {
+    // F11 fullscreen browsers, Discord, media players, launchers/IDEs, and OpenMic -> false.
+    for (const wchar_t* non_game :
+         {L"chrome.exe", L"msedge.exe", L"firefox.exe", L"discord.exe", L"vlc.exe", L"code.exe",
+          L"open-mic.exe", L"antigravity.exe", L"steamwebhelper.exe", L"systemsettings.exe"}) {
       FullscreenCandidateInfo app = borderless;
       app.exe_name = non_game;
       TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(app));
     }
+
+    // Captioned windowed app on Monitor 2 while D3D fullscreen runs on Monitor 1 -> false.
+    FullscreenCandidateInfo second_mon_windowed;
+    second_mon_windowed.is_visible = true;
+    second_mon_windowed.has_caption = true;
+    second_mon_windowed.d3d_exclusive_fullscreen = true;
+    second_mon_windowed.client_screen_rect = {100, 100, 1380, 820};
+    second_mon_windowed.monitor_rect = {0, 0, 1920, 1080};
+    second_mon_windowed.exe_name = L"utilityapp.exe";
+    TEST_ASSERT(!openmic::KeyController::is_fullscreen_game_candidate(second_mon_windowed));
 
     // Windowed game (1280x720 on 1920x1080) -> false.
     FullscreenCandidateInfo windowed;

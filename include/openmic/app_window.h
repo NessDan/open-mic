@@ -19,6 +19,7 @@ struct AppCallbacks {
   std::function<void()> on_bind_in_game;
   std::function<void()> on_add_focused_game;
   std::function<void()> on_cycle_device;
+  std::function<void(bool visible)> on_studio_visibility_changed;
   std::function<void()> on_quit;
 };
 
