@@ -32,3 +32,4 @@ open-mic.ini
 *.key
 .DS_Store
 Thumbs.db
+.notes/
