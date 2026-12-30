@@ -35,7 +35,7 @@ class AppWindow {
               AppCallbacks callbacks, bool start_minimized);
   void show_studio();
   void hide_studio_to_tray();
-  void update_tray_state(bool muted, bool transmitting);
+  void update_tray_state(bool muted, bool transmitting, bool standby = false);
   void sync_config(const AppConfig& cfg);
   void set_status_toast(const std::wstring& msg);
   void notify_key_capture_state(bool ptt, bool mute);

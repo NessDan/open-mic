@@ -27,7 +27,7 @@ namespace {
 
 constexpr uint64_t kChatPauseAutoExpireMs = 15000;
 constexpr size_t kDispatchRingCapacity = 256;
-constexpr UINT kMsgSyncMouseHook = WM_APP + 42;
+constexpr UINT kMsgSyncInputHooks = WM_APP + 42;
 
 bool is_mouse_vk(uint32_t vk) { return vk == VK_XBUTTON1 || vk == VK_XBUTTON2 || vk == VK_MBUTTON; }
 
@@ -227,6 +227,7 @@ enum class ActionKind : uint8_t {
   FocusChange,
   KeyCapture,
   ForegroundHwnd,
+  CheckLatchedGame,
 };
 
 struct DispatchAction {
@@ -316,6 +317,31 @@ struct KeyController::Impl {
   bool focused_is_fullscreen = false;
   std::wstring focused_exe_name;
 
+  // Active game-process latch (keeps mic & input hooks warm across Alt+Tab until the game exits).
+  bool latched_game_active = false;
+  DWORD latched_game_pid = 0;
+  HWND latched_game_hwnd = nullptr;
+  std::wstring latched_game_exe;
+  HANDLE latched_game_proc = nullptr;
+  HANDLE latched_game_wait = nullptr;
+  bool latched_has_sync = false;
+
+  struct DetachedGameHandles {
+    HANDLE wait_handle = nullptr;
+    HANDLE proc_handle = nullptr;
+
+    void release() noexcept {
+      if (wait_handle != nullptr) {
+        UnregisterWaitEx(wait_handle, INVALID_HANDLE_VALUE);
+        wait_handle = nullptr;
+      }
+      if (proc_handle != nullptr) {
+        CloseHandle(proc_handle);
+        proc_handle = nullptr;
+      }
+    }
+  };
+
   // Cached foreground HWND -> exe basename (accessed on dispatch thread or before start_hooks).
   std::mutex fg_cache_mutex;
   HWND cached_fg_hwnd = nullptr;
@@ -337,11 +363,14 @@ struct KeyController::Impl {
   std::atomic<uint64_t> chat_pause_start_atomic{0};
   std::atomic<bool> focused_is_target_atomic{false};
   std::atomic<bool> focused_is_fullscreen_atomic{false};
+  std::atomic<bool> focused_is_excluded_atomic{true};
   std::atomic<bool> scope_active_atomic{false};
+  std::atomic<bool> game_session_active_atomic{false};
   std::atomic<bool> capturing_key_atomic{false};
   std::atomic<uint32_t> mute_vk_atomic{'V'};
   std::atomic<uint32_t> cough_mute_vk_atomic{0};
   std::atomic<bool> chat_guard_armed_atomic{false};
+  std::atomic<bool> want_kb_hook_atomic{false};
   std::atomic<bool> want_mouse_hook_atomic{false};
 
   // Protected by callback_mutex.
@@ -383,6 +412,40 @@ struct KeyController::Impl {
 
   static std::atomic<Impl*> active_hook_instance;
 
+  DetachedGameHandles detach_latched_game_locked() {
+    DetachedGameHandles out;
+    out.wait_handle = latched_game_wait;
+    out.proc_handle = latched_game_proc;
+    latched_game_wait = nullptr;
+    latched_game_proc = nullptr;
+    latched_game_active = false;
+    latched_game_pid = 0;
+    latched_game_hwnd = nullptr;
+    latched_game_exe.clear();
+    latched_has_sync = false;
+    return out;
+  }
+
+  bool is_latched_game_still_alive_locked() const {
+    if (!latched_game_active) {
+      return false;
+    }
+    if (dry_run) {
+      return true;
+    }
+    if (latched_game_proc != nullptr) {
+      if (latched_has_sync) {
+        return WaitForSingleObject(latched_game_proc, 0) == WAIT_TIMEOUT;
+      }
+      DWORD code = 0;
+      return GetExitCodeProcess(latched_game_proc, &code) != FALSE && code == STILL_ACTIVE;
+    }
+    if (latched_game_hwnd != nullptr) {
+      return IsWindow(latched_game_hwnd) != FALSE;
+    }
+    return false;
+  }
+
   bool is_scope_active_locked() const {
     switch (focus_scope) {
       case FocusScope::Global:
@@ -390,24 +453,43 @@ struct KeyController::Impl {
       case FocusScope::TargetGamesOnly:
         return focused_is_target;
       case FocusScope::Fullscreen:
-        return focused_is_fullscreen;
+        return focused_is_fullscreen || focused_is_target;
     }
     return false;
   }
 
-  void sync_scope_atomic_locked() {
-    scope_active_atomic.store(is_scope_active_locked(), std::memory_order_release);
+  bool is_game_session_active_locked() const {
+    return (focus_scope == FocusScope::Global) || is_scope_active_locked() || latched_game_active;
   }
 
-  void sync_mouse_hook_demand_locked() {
-    const bool want = is_mouse_vk(mute_vk) || is_mouse_vk(cough_mute_vk) || capturing_key;
-    const bool prev = want_mouse_hook_atomic.exchange(want, std::memory_order_acq_rel);
-    if (want != prev) {
+  void sync_input_hooks_demand_locked() {
+    const bool session_on = is_game_session_active_locked();
+    const bool has_kb_bind = (mute_vk != 0 && !is_mouse_vk(mute_vk)) ||
+                             (cough_mute_vk != 0 && !is_mouse_vk(cough_mute_vk)) ||
+                             (chat_guard_enter && is_printable_vk(ptt_vk));
+    const bool has_mouse_bind = is_mouse_vk(mute_vk) || is_mouse_vk(cough_mute_vk);
+    const bool want_kb = capturing_key || (session_on && has_kb_bind);
+    const bool want_mouse = capturing_key || (session_on && has_mouse_bind);
+
+    if ((!want_kb && !is_mouse_vk(mute_vk)) || (!want_mouse && is_mouse_vk(mute_vk))) {
+      mute_physically_down = false;
+      swallowed_mute_down = false;
+    }
+
+    const bool prev_kb = want_kb_hook_atomic.exchange(want_kb, std::memory_order_acq_rel);
+    const bool prev_mouse = want_mouse_hook_atomic.exchange(want_mouse, std::memory_order_acq_rel);
+    if (want_kb != prev_kb || want_mouse != prev_mouse) {
       const DWORD tid = hook_thread_id.load(std::memory_order_acquire);
       if (tid != 0) {
-        PostThreadMessageW(tid, kMsgSyncMouseHook, 0, 0);
+        PostThreadMessageW(tid, kMsgSyncInputHooks, 0, 0);
       }
     }
+  }
+
+  void sync_scope_atomic_locked() {
+    scope_active_atomic.store(is_scope_active_locked(), std::memory_order_release);
+    game_session_active_atomic.store(is_game_session_active_locked(), std::memory_order_release);
+    sync_input_hooks_demand_locked();
   }
 
   bool desired_transmit_locked() const {
@@ -494,6 +576,10 @@ struct KeyController::Impl {
         break;
       case ActionKind::ForegroundHwnd: {
         inspect_and_update_foreground_hwnd(action.hwnd, /*force_sync=*/true);
+        break;
+      }
+      case ActionKind::CheckLatchedGame: {
+        check_latched_game_exit(/*force_sync=*/true);
         break;
       }
     }
@@ -629,9 +715,47 @@ struct KeyController::Impl {
     dispatch_running.store(false, std::memory_order_release);
   }
 
+  static void CALLBACK on_game_process_wait_cb(PVOID ctx, BOOLEAN /*timed_out*/) {
+    auto* self = static_cast<Impl*>(ctx);
+    if (self != nullptr) {
+      DispatchAction action;
+      action.kind = ActionKind::CheckLatchedGame;
+      self->enqueue_single_action(std::move(action));
+    }
+  }
+
+  void check_latched_game_exit(bool force_sync) {
+    DetachedGameHandles old_handles;
+    ActionBatch batch;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      if (!latched_game_active || is_latched_game_still_alive_locked()) {
+        return;
+      }
+      const bool prev_session = is_game_session_active_locked();
+      old_handles = detach_latched_game_locked();
+      const bool next_scope = is_scope_active_locked();
+      const bool next_session = is_game_session_active_locked();
+      sync_scope_atomic_locked();
+      if (next_session != prev_session) {
+        batch.push_focus_change(next_scope, focused_exe_name);
+      }
+    }
+    old_handles.release();
+    if (force_sync) {
+      for (size_t i = 0; i < batch.count; ++i) {
+        execute_action_now(batch.items[i]);
+      }
+    } else {
+      dispatch_batch(batch);
+    }
+  }
+
   void inspect_and_update_foreground_hwnd(HWND hwnd, bool force_sync) {
     if (hwnd == nullptr || !IsWindow(hwnd)) {
-      update_focused_window(L"", /*is_fullscreen=*/false, /*always_notify=*/false, force_sync);
+      focused_is_excluded_atomic.store(true, std::memory_order_release);
+      update_focused_window(L"", /*is_fullscreen=*/false, /*always_notify=*/false, force_sync, 0,
+                            nullptr);
       return;
     }
 
@@ -651,57 +775,67 @@ struct KeyController::Impl {
       }
     }
 
-    FullscreenCandidateInfo info;
-    info.is_visible = IsWindowVisible(hwnd) != FALSE;
-    info.is_minimized = IsIconic(hwnd) != FALSE;
-    info.is_desktop_or_shell = (hwnd == GetDesktopWindow() || hwnd == GetShellWindow());
+    const bool is_excluded = is_excluded_non_game_exe(exe_name);
+    focused_is_excluded_atomic.store(is_excluded, std::memory_order_release);
 
-    wchar_t class_buf[128]{};
-    const int cls_len = GetClassNameW(hwnd, class_buf, 128);
-    if (cls_len > 0) {
-      info.class_name.assign(class_buf, static_cast<size_t>(cls_len));
-    }
-    info.exe_name = exe_name;
+    bool is_fullscreen = false;
+    if (!is_excluded) {
+      FullscreenCandidateInfo info;
+      info.is_visible = IsWindowVisible(hwnd) != FALSE;
+      info.is_minimized = IsIconic(hwnd) != FALSE;
+      info.is_desktop_or_shell = (hwnd == GetDesktopWindow() || hwnd == GetShellWindow());
 
-    if (info.is_visible && !info.is_minimized && !info.is_desktop_or_shell) {
-      const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-      info.has_caption = (style & WS_CAPTION) == WS_CAPTION;
-      info.is_maximized = (IsZoomed(hwnd) != FALSE) || ((style & WS_MAXIMIZE) != 0);
+      wchar_t class_buf[128]{};
+      const int cls_len = GetClassNameW(hwnd, class_buf, 128);
+      if (cls_len > 0) {
+        info.class_name.assign(class_buf, static_cast<size_t>(cls_len));
+      }
+      info.exe_name = exe_name;
 
-      RECT cli{};
-      if (GetClientRect(hwnd, &cli)) {
-        POINT tl{0, 0};
-        POINT br{cli.right, cli.bottom};
-        if (ClientToScreen(hwnd, &tl) && ClientToScreen(hwnd, &br)) {
-          info.client_screen_rect = {tl.x, tl.y, br.x, br.y};
+      if (info.is_visible && !info.is_minimized && !info.is_desktop_or_shell) {
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        info.has_caption = (style & WS_CAPTION) == WS_CAPTION;
+        info.is_maximized = (IsZoomed(hwnd) != FALSE) || ((style & WS_MAXIMIZE) != 0);
+
+        RECT cli{};
+        if (GetClientRect(hwnd, &cli)) {
+          POINT tl{0, 0};
+          POINT br{cli.right, cli.bottom};
+          if (ClientToScreen(hwnd, &tl) && ClientToScreen(hwnd, &br)) {
+            info.client_screen_rect = {tl.x, tl.y, br.x, br.y};
+          }
+        }
+
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (mon != nullptr) {
+          MONITORINFO mi{};
+          mi.cbSize = sizeof(mi);
+          if (GetMonitorInfoW(mon, &mi)) {
+            info.monitor_rect = mi.rcMonitor;
+          }
+        }
+
+        QUERY_USER_NOTIFICATION_STATE quns = QUNS_NOT_PRESENT;
+        if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+            quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+          info.d3d_exclusive_fullscreen = true;
         }
       }
 
-      HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-      if (mon != nullptr) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(mon, &mi)) {
-          info.monitor_rect = mi.rcMonitor;
-        }
-      }
-
-      QUERY_USER_NOTIFICATION_STATE quns = QUNS_NOT_PRESENT;
-      if (SUCCEEDED(SHQueryUserNotificationState(&quns)) && quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
-        info.d3d_exclusive_fullscreen = true;
-      }
+      is_fullscreen = KeyController::is_fullscreen_game_candidate(info);
     }
 
-    const bool is_fullscreen = KeyController::is_fullscreen_game_candidate(info);
-    update_focused_window(exe_name, is_fullscreen, /*always_notify=*/false, force_sync);
+    update_focused_window(exe_name, is_fullscreen, /*always_notify=*/false, force_sync, pid, hwnd);
   }
 
   void update_focused_window(const std::wstring& exe_name, bool is_fullscreen, bool always_notify,
-                             bool force_sync) {
+                             bool force_sync, DWORD pid = 0, HWND hwnd = nullptr) {
+    DetachedGameHandles old_handles;
     ActionBatch batch;
     {
       std::lock_guard<std::mutex> lock(state_mutex);
       const bool prev_scope = is_scope_active_locked();
+      const bool prev_session = is_game_session_active_locked();
       const bool next_is_target = KeyController::exe_matches_target_list(exe_name, target_games);
       const bool changed = (next_is_target != focused_is_target) ||
                            (is_fullscreen != focused_is_fullscreen) ||
@@ -712,16 +846,76 @@ struct KeyController::Impl {
       focused_is_target_atomic.store(next_is_target, std::memory_order_release);
       focused_is_fullscreen_atomic.store(is_fullscreen, std::memory_order_release);
       const bool next_scope = is_scope_active_locked();
+
+      if (focus_scope != FocusScope::Global && next_scope) {
+        if (dry_run) {
+          latched_game_active = true;
+          latched_game_exe = exe_name;
+        } else if (pid != 0) {
+          if (latched_game_active && latched_game_pid == pid &&
+              is_latched_game_still_alive_locked()) {
+            latched_game_hwnd = hwnd;
+            latched_game_exe = exe_name;
+          } else {
+            old_handles = detach_latched_game_locked();
+            HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            bool has_sync = true;
+            if (proc == nullptr) {
+              proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+            }
+            if (proc == nullptr) {
+              has_sync = false;
+              proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            }
+            bool alive = true;
+            if (proc != nullptr) {
+              if (has_sync) {
+                alive = (WaitForSingleObject(proc, 0) == WAIT_TIMEOUT);
+              } else {
+                DWORD code = 0;
+                alive = (GetExitCodeProcess(proc, &code) != FALSE && code == STILL_ACTIVE);
+              }
+              if (!alive) {
+                CloseHandle(proc);
+                proc = nullptr;
+              }
+            }
+            if (alive) {
+              latched_game_active = true;
+              latched_game_pid = pid;
+              latched_game_hwnd = hwnd;
+              latched_game_exe = exe_name;
+              latched_game_proc = proc;
+              latched_has_sync = has_sync && (proc != nullptr);
+              if (latched_has_sync) {
+                HANDLE wait_h = nullptr;
+                if (RegisterWaitForSingleObject(&wait_h, proc, &Impl::on_game_process_wait_cb, this,
+                                                INFINITE, WT_EXECUTEONLYONCE) != FALSE) {
+                  latched_game_wait = wait_h;
+                } else {
+                  latched_has_sync = false;
+                }
+              }
+            }
+          }
+        }
+      } else if (!dry_run && latched_game_active && !is_latched_game_still_alive_locked()) {
+        old_handles = detach_latched_game_locked();
+      }
+
+      const bool next_session = is_game_session_active_locked();
       sync_scope_atomic_locked();
       if (!next_scope && cough_muted) {
         cough_muted = false;
         cough_muted_atomic.store(false, std::memory_order_release);
       }
       reconcile_ptt_locked(batch);
-      if (always_notify || changed || (next_scope != prev_scope)) {
+      if (always_notify || changed || (next_scope != prev_scope) ||
+          (next_session != prev_session)) {
         batch.push_focus_change(next_scope, exe_name);
       }
     }
+    old_handles.release();
     if (force_sync) {
       for (size_t i = 0; i < batch.count; ++i) {
         execute_action_now(batch.items[i]);
@@ -768,7 +962,7 @@ struct KeyController::Impl {
         }
         capturing_key = false;
         capturing_key_atomic.store(false, std::memory_order_release);
-        sync_mouse_hook_demand_locked();
+        sync_input_hooks_demand_locked();
         KeyCaptureCallback cb = std::move(capture_cb);
         capture_cb = nullptr;
         if (ev.vk != VK_ESCAPE && cb) {
@@ -972,6 +1166,7 @@ KeyController::~KeyController() {
 }
 
 void KeyController::apply_config(const AppConfig& cfg) {
+  Impl::DetachedGameHandles old_handles;
   ActionBatch batch;
   {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -1004,7 +1199,6 @@ void KeyController::apply_config(const AppConfig& cfg) {
     impl_->cough_mute_vk_atomic.store(impl_->cough_mute_vk, std::memory_order_release);
     impl_->chat_guard_armed_atomic.store(impl_->chat_guard_enter && is_printable_vk(impl_->ptt_vk),
                                          std::memory_order_release);
-    impl_->sync_mouse_hook_demand_locked();
 
     if (!impl_->chat_guard_enter || !is_printable_vk(impl_->ptt_vk)) {
       impl_->chat_paused = false;
@@ -1021,6 +1215,14 @@ void KeyController::apply_config(const AppConfig& cfg) {
       impl_->swallowed_mute_down = false;
     }
 
+    if (impl_->latched_game_active) {
+      if (impl_->focus_scope == FocusScope::Global ||
+          (impl_->focus_scope == FocusScope::TargetGamesOnly &&
+           !exe_matches_target_list(impl_->latched_game_exe, impl_->target_games))) {
+        old_handles = impl_->detach_latched_game_locked();
+      }
+    }
+
     impl_->focused_is_target =
         exe_matches_target_list(impl_->focused_exe_name, impl_->target_games);
     impl_->focused_is_target_atomic.store(impl_->focused_is_target, std::memory_order_release);
@@ -1033,6 +1235,7 @@ void KeyController::apply_config(const AppConfig& cfg) {
     impl_->reconcile_ptt_locked(batch);
   }
 
+  old_handles.release();
   impl_->dispatch_batch(batch);
 }
 
@@ -1068,7 +1271,10 @@ bool KeyController::start_hooks() {
     impl_->hook_thread_id.store(GetCurrentThreadId(), std::memory_order_release);
 
     HINSTANCE mod = GetModuleHandleW(nullptr);
-    HHOOK kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &Impl::low_level_keyboard_proc, mod, 0);
+    const bool need_kb = impl_->want_kb_hook_atomic.load(std::memory_order_acquire);
+    HHOOK kb_hook = need_kb
+                        ? SetWindowsHookExW(WH_KEYBOARD_LL, &Impl::low_level_keyboard_proc, mod, 0)
+                        : nullptr;
     const bool need_mouse = impl_->want_mouse_hook_atomic.load(std::memory_order_acquire);
     HHOOK mouse_hook =
         need_mouse ? SetWindowsHookExW(WH_MOUSE_LL, &Impl::low_level_mouse_proc, mod, 0) : nullptr;
@@ -1076,7 +1282,8 @@ bool KeyController::start_hooks() {
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                         &Impl::win_event_foreground_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
 
-    const bool ok = (kb_hook != nullptr && (!need_mouse || mouse_hook != nullptr));
+    const bool ok = (win_hook != nullptr && (!need_kb || kb_hook != nullptr) &&
+                     (!need_mouse || mouse_hook != nullptr));
     {
       std::lock_guard<std::mutex> lock(ready_mutex);
       installed_ok = ok;
@@ -1095,7 +1302,14 @@ bool KeyController::start_hooks() {
       }
 
       while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.hwnd == nullptr && msg.message == kMsgSyncMouseHook) {
+        if (msg.hwnd == nullptr && msg.message == kMsgSyncInputHooks) {
+          const bool want_kb = impl_->want_kb_hook_atomic.load(std::memory_order_acquire);
+          if (want_kb && kb_hook == nullptr) {
+            kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, &Impl::low_level_keyboard_proc, mod, 0);
+          } else if (!want_kb && kb_hook != nullptr) {
+            UnhookWindowsHookEx(kb_hook);
+            kb_hook = nullptr;
+          }
           const bool want_mouse = impl_->want_mouse_hook_atomic.load(std::memory_order_acquire);
           if (want_mouse && mouse_hook == nullptr) {
             mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, &Impl::low_level_mouse_proc, mod, 0);
@@ -1150,6 +1364,14 @@ void KeyController::stop_hooks() {
     }
     impl_->hook_thread.join();
   }
+
+  Impl::DetachedGameHandles old_handles;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    old_handles = impl_->detach_latched_game_locked();
+    impl_->sync_scope_atomic_locked();
+  }
+  old_handles.release();
 
   Impl* current = impl_.get();
   Impl::active_hook_instance.compare_exchange_strong(current, nullptr, std::memory_order_acq_rel);
@@ -1252,6 +1474,22 @@ bool KeyController::is_scope_active() const {
   return impl_->scope_active_atomic.load(std::memory_order_acquire);
 }
 
+bool KeyController::is_game_session_active() const {
+  return impl_->game_session_active_atomic.load(std::memory_order_acquire);
+}
+
+bool KeyController::is_focused_excluded_desktop_app() const {
+  return impl_->focused_is_excluded_atomic.load(std::memory_order_acquire);
+}
+
+bool KeyController::is_keyboard_hook_desired() const {
+  return impl_->want_kb_hook_atomic.load(std::memory_order_acquire);
+}
+
+bool KeyController::is_mouse_hook_desired() const {
+  return impl_->want_mouse_hook_atomic.load(std::memory_order_acquire);
+}
+
 void KeyController::refresh_foreground_window() {
   if (impl_->dry_run) {
     return;
@@ -1272,8 +1510,31 @@ void KeyController::set_focused_exe_for_test(const std::wstring& exe_name) {
 }
 
 void KeyController::set_focused_window_for_test(const std::wstring& exe_name, bool is_fullscreen) {
+  impl_->focused_is_excluded_atomic.store(is_excluded_non_game_exe(exe_name),
+                                          std::memory_order_release);
   impl_->update_focused_window(exe_name, is_fullscreen, /*always_notify=*/true,
                                /*force_sync=*/false);
+}
+
+void KeyController::clear_latched_game_for_test() {
+  Impl::DetachedGameHandles old_handles;
+  ActionBatch batch;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    if (!impl_->latched_game_active) {
+      return;
+    }
+    const bool prev_session = impl_->is_game_session_active_locked();
+    old_handles = impl_->detach_latched_game_locked();
+    const bool next_scope = impl_->is_scope_active_locked();
+    const bool next_session = impl_->is_game_session_active_locked();
+    impl_->sync_scope_atomic_locked();
+    if (next_session != prev_session) {
+      batch.push_focus_change(next_scope, impl_->focused_exe_name);
+    }
+  }
+  old_handles.release();
+  impl_->dispatch_batch(batch);
 }
 
 bool KeyController::handle_key_event(const KeyEventInput& ev) {
@@ -1285,7 +1546,7 @@ void KeyController::begin_key_capture(KeyCaptureCallback cb) {
   impl_->capture_cb = std::move(cb);
   impl_->capturing_key = true;
   impl_->capturing_key_atomic.store(true, std::memory_order_release);
-  impl_->sync_mouse_hook_demand_locked();
+  impl_->sync_input_hooks_demand_locked();
 }
 
 void KeyController::cancel_key_capture() {
@@ -1293,7 +1554,7 @@ void KeyController::cancel_key_capture() {
   impl_->capture_cb = nullptr;
   impl_->capturing_key = false;
   impl_->capturing_key_atomic.store(false, std::memory_order_release);
-  impl_->sync_mouse_hook_demand_locked();
+  impl_->sync_input_hooks_demand_locked();
 }
 
 bool KeyController::is_capturing_key() const {

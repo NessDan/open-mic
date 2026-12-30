@@ -31,7 +31,7 @@ void test_defaults_and_clamping() {
   TEST_ASSERT(def.mute_vk == 'V');
   TEST_ASSERT(def.focus_scope == openmic::FocusScope::Fullscreen);
   TEST_ASSERT(def.target_games.size() == 7);
-  TEST_ASSERT(!def.close_to_tray);
+  TEST_ASSERT(def.close_to_tray);
 
   openmic::AppConfig cfg;
   cfg.open_threshold_db = -2.0f;   // clamp -> -6

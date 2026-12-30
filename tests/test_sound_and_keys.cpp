@@ -222,11 +222,21 @@ void test_cue_stream_mixer_cold_primer_warm_crossfade_and_idle_stop() {
       TEST_ASSERT(block[i] == 0.0f);
     }
 
-    // Dry-run SoundPlayer set_keep_warm must remain completely silent / safe.
+    // Dry-run SoundPlayer set_keep_warm and set_standby must remain completely silent / safe.
     openmic::SoundPlayer dry_player(/*dry_run=*/true);
+    TEST_ASSERT(!dry_player.is_standby());
     dry_player.set_keep_warm(true);
     dry_player.play(openmic::CueType::Mute);
     dry_player.set_keep_warm(false);
+
+    openmic::SoundPlayer standby_player(/*dry_run=*/true, /*initial_standby=*/true);
+    TEST_ASSERT(standby_player.is_dry_run());
+    TEST_ASSERT(standby_player.is_standby());
+    standby_player.play(openmic::CueType::Mute);
+    standby_player.set_standby(false);
+    TEST_ASSERT(!standby_player.is_standby());
+    standby_player.set_standby(true);
+    TEST_ASSERT(standby_player.is_standby());
   }
 }
 
@@ -714,6 +724,115 @@ void test_fullscreen_game_detection_and_scope() {
   }
 }
 
+void test_game_session_latch_and_dynamic_input_hooks() {
+  std::vector<SentKeyEvent> sent;
+  openmic::KeyController keys(
+      [&](uint32_t vk, bool down) {
+        sent.push_back(SentKeyEvent{vk, down});
+      },
+      /*dry_run=*/true);
+
+  int focus_cb_count = 0;
+  bool last_scope = false;
+  std::wstring last_exe;
+  keys.set_callbacks(nullptr, nullptr, [&](bool scope_ok, const std::wstring& exe) {
+    ++focus_cb_count;
+    last_scope = scope_ok;
+    last_exe = exe;
+  });
+
+  openmic::AppConfig cfg;
+  cfg.ptt_vk = VK_F13;
+  cfg.mute_vk = 'V';
+  cfg.cough_mute_vk = 0;
+  cfg.focus_scope = openmic::FocusScope::Fullscreen;
+  keys.apply_config(cfg);
+
+  // Desktop standby: no scope, no active game session, and zero input hooks demanded.
+  keys.set_focused_window_for_test(L"explorer.exe", false);
+  TEST_ASSERT(!keys.is_scope_active());
+  TEST_ASSERT(!keys.is_game_session_active());
+  TEST_ASSERT(keys.is_focused_excluded_desktop_app());
+  TEST_ASSERT(!keys.is_keyboard_hook_desired());
+  TEST_ASSERT(!keys.is_mouse_hook_desired());
+
+  // Windowed target game under FocusScope::Fullscreen activates scope, latches game session,
+  // and demands WH_KEYBOARD_LL (without WH_MOUSE_LL).
+  keys.set_focused_window_for_test(L"project8.exe", false);
+  TEST_ASSERT(keys.is_target_focused());
+  TEST_ASSERT(!keys.is_fullscreen_focused());
+  TEST_ASSERT(keys.is_scope_active());
+  TEST_ASSERT(keys.is_game_session_active());
+  TEST_ASSERT(!keys.is_focused_excluded_desktop_app());
+  TEST_ASSERT(keys.is_keyboard_hook_desired());
+  TEST_ASSERT(!keys.is_mouse_hook_desired());
+
+  keys.set_voice_active(true);
+  TEST_ASSERT(keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 1 && sent[0].vk == VK_F13 && sent[0].down);
+
+  // Alt-tab to chrome.exe while project8.exe is still running:
+  // foreground scope & PTT drop immediately, 'V' passes through, while game session stays warm.
+  keys.set_focused_window_for_test(L"chrome.exe", false);
+  TEST_ASSERT(!keys.is_scope_active());
+  TEST_ASSERT(!keys.is_transmitting());
+  TEST_ASSERT(sent.size() == 2 && sent[1].vk == VK_F13 && !sent[1].down);
+  TEST_ASSERT(keys.is_focused_excluded_desktop_app());
+  TEST_ASSERT(keys.is_game_session_active());
+  TEST_ASSERT(keys.is_keyboard_hook_desired());
+
+  openmic::KeyEventInput v_down{'V', true, false, 0, 100};
+  openmic::KeyEventInput v_up{'V', false, false, 0, 120};
+  TEST_ASSERT(!keys.handle_key_event(v_down));
+  TEST_ASSERT(!keys.handle_key_event(v_up));
+  TEST_ASSERT(!keys.is_muted());
+
+  // Simulating game process exit clears game session, drops keyboard hook demand, and notifies.
+  const int before_exit_cb = focus_cb_count;
+  keys.clear_latched_game_for_test();
+  TEST_ASSERT(!keys.is_game_session_active());
+  TEST_ASSERT(!keys.is_keyboard_hook_desired());
+  TEST_ASSERT(!keys.is_mouse_hook_desired());
+  TEST_ASSERT(focus_cb_count == before_exit_cb + 1);
+  TEST_ASSERT(!last_scope && last_exe == L"chrome.exe");
+
+  // Mouse-bound mute key + key capture demand transitions.
+  cfg.mute_vk = VK_XBUTTON1;
+  keys.apply_config(cfg);
+  TEST_ASSERT(!keys.is_keyboard_hook_desired());
+  TEST_ASSERT(!keys.is_mouse_hook_desired());
+
+  keys.begin_key_capture([](uint32_t) {});
+  TEST_ASSERT(keys.is_keyboard_hook_desired());
+  TEST_ASSERT(keys.is_mouse_hook_desired());
+  keys.cancel_key_capture();
+  TEST_ASSERT(!keys.is_keyboard_hook_desired());
+  TEST_ASSERT(!keys.is_mouse_hook_desired());
+
+  // Unknown fullscreen game latches under Fullscreen and demands mouse hook (not keyboard hook).
+  keys.set_focused_window_for_test(L"helldivers2.exe", true);
+  TEST_ASSERT(keys.is_scope_active());
+  TEST_ASSERT(keys.is_game_session_active());
+  TEST_ASSERT(!keys.is_keyboard_hook_desired());
+  TEST_ASSERT(keys.is_mouse_hook_desired());
+
+  // Switching scope to TargetGamesOnly clears incompatible non-target latch immediately.
+  keys.set_focused_window_for_test(L"explorer.exe", false);
+  TEST_ASSERT(keys.is_game_session_active());
+  cfg.focus_scope = openmic::FocusScope::TargetGamesOnly;
+  keys.apply_config(cfg);
+  TEST_ASSERT(!keys.is_game_session_active());
+  TEST_ASSERT(!keys.is_mouse_hook_desired());
+
+  // Switching to Global scope keeps session and bound mouse hook active everywhere.
+  cfg.focus_scope = openmic::FocusScope::Global;
+  keys.apply_config(cfg);
+  TEST_ASSERT(keys.is_scope_active());
+  TEST_ASSERT(keys.is_game_session_active());
+  TEST_ASSERT(!keys.is_keyboard_hook_desired());
+  TEST_ASSERT(keys.is_mouse_hook_desired());
+}
+
 }  // namespace
 
 void run_sound_and_key_tests() {
@@ -725,4 +844,5 @@ void run_sound_and_key_tests() {
   test_key_controller_chat_guard_and_cough_mute();
   test_key_controller_capture_and_helpers();
   test_fullscreen_game_detection_and_scope();
+  test_game_session_latch_and_dynamic_input_hooks();
 }

@@ -965,8 +965,8 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"Enter or Esc so talking doesn't spam text chat."};
     case TooltipTarget::FocusScopeToggle:
       return {L"ACTIVATION FOCUS SCOPE",
-              L"Fullscreen auto-detects fullscreen & borderless games (ignoring desktop, browsers, "
-              L"and Discord). Target Games uses your .exe list; Global runs everywhere."};
+              L"Fullscreen auto-detects games (plus Target Games) and sleeps your mic on the "
+              L"desktop. Target Games uses only your .exe list; Global keeps the mic always on."};
     case TooltipTarget::AddFocusedGameBtn:
       return {L"+ ADD FOCUSED GAME (3s)",
               L"Click, then alt-tab into your game within 3 seconds to add its .exe to Target "
@@ -993,8 +993,8 @@ TooltipCopy UiRenderer::tooltip_copy_for(TooltipTarget target) {
               L"your game's minimap."};
     case TooltipTarget::CloseToTrayToggle:
       return {L"CLOSE [X] TO SYSTEM TRAY",
-              L"Off (default): Minimize [_] hides to the system tray and Close [X] quits OpenMic. "
-              L"On: Close [X] also hides to the tray."};
+              L"On (default): Close [X] hides OpenMic to the system tray while Minimize [_] "
+              L"minimizes to your taskbar. Off: Close [X] quits OpenMic."};
     case TooltipTarget::StartupToggle:
       return {L"LAUNCH ON WINDOWS STARTUP",
               L"Automatically starts OpenMic minimized in the system tray when you sign in to "
@@ -1178,6 +1178,9 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                   L"OPENMIC", DT_LEFT | DT_VCENTER);
 
     // Active scope readout underneath wordmark.
+    const bool exe_is_target =
+        !vm.focused_exe_name.empty() &&
+        KeyController::exe_matches_target_list(vm.focused_exe_name, vm.config.target_games);
     std::wstring scope_line;
     Color scope_ink = kInkSecondary;
     if (vm.config.focus_scope == FocusScope::Global) {
@@ -1185,6 +1188,9 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     } else if (vm.config.focus_scope == FocusScope::Fullscreen) {
       if (vm.focused_fullscreen && !vm.focused_exe_name.empty()) {
         scope_line = L"FULLSCREEN: " + vm.focused_exe_name;
+        scope_ink = rgb(0xB8, 0xB8, 0xB2);
+      } else if (exe_is_target) {
+        scope_line = L"TARGET: " + vm.focused_exe_name;
         scope_ink = rgb(0xB8, 0xB8, 0xB2);
       } else {
         scope_line = L"SCOPE: FULLSCREEN ONLY";
@@ -1588,18 +1594,20 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
     emit_tooltip(TooltipTarget::ActiveTargetsBox, target_box);
     const bool fullscreen_matched = (vm.config.focus_scope == FocusScope::Fullscreen) &&
                                     vm.focused_fullscreen && !vm.focused_exe_name.empty();
-    const bool target_matched =
-        (vm.config.focus_scope == FocusScope::TargetGamesOnly) && !vm.focused_exe_name.empty() &&
-        KeyController::exe_matches_target_list(vm.focused_exe_name, vm.config.target_games);
+    const bool target_matched = (vm.config.focus_scope == FocusScope::TargetGamesOnly ||
+                                 vm.config.focus_scope == FocusScope::Fullscreen) &&
+                                exe_is_target;
     const bool box_matched = fullscreen_matched || target_matched;
     draw_rounded_rect(chrome, target_box, sx(4.0f), kRecessedBg,
                       box_matched ? rgb(0x23, 0x5A, 0x3A) : kBorderSubtle, sx(1.0f));
     {
       if (vm.config.focus_scope == FocusScope::Fullscreen) {
-        if (fullscreen_matched) {
+        if (fullscreen_matched || target_matched) {
           draw_led_dot(chrome, target_box.x + sx(14.0f), target_box.y + sx(12.0f), sx(3.0f),
                        kAccentLive, true);
-          const std::wstring fs_hdr = L"FULLSCREEN ACTIVE: " + vm.focused_exe_name;
+          const std::wstring fs_hdr =
+              (fullscreen_matched ? L"FULLSCREEN ACTIVE: " : L"TARGET ACTIVE: ") +
+              vm.focused_exe_name;
           draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kAccentLive,
                         {target_box.x + sx(22.0f), target_box.y + sx(5.0f),
                          target_box.w - sx(32.0f), sx(14.0f)},
@@ -1607,7 +1615,8 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
           draw_text_gdi(chrome.dc, impl_->f_mono_small, rgb(0xBE, 0xBE, 0xB8),
                         {target_box.x + sx(10.0f), target_box.y + sx(20.0f),
                          target_box.w - sx(20.0f), sx(18.0f)},
-                        L"Auto-detected fullscreen / borderless app",
+                        fullscreen_matched ? L"Auto-detected fullscreen / borderless app"
+                                           : L"Matched Target Games list (windowed)",
                         DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         } else {
           draw_text_gdi(chrome.dc, impl_->f_mono_tiny, kInkSecondary,
@@ -1617,7 +1626,7 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
           draw_text_gdi(chrome.dc, impl_->f_mono_small, rgb(0xBE, 0xBE, 0xB8),
                         {target_box.x + sx(10.0f), target_box.y + sx(20.0f),
                          target_box.w - sx(20.0f), sx(18.0f)},
-                        L"HUD & mic hidden on Windows desktop",
+                        L"Mic & HUD sleep on Windows desktop",
                         DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         }
       } else {
@@ -1734,11 +1743,11 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                     srect(32.0f, 738.0f, 632.0f, 20.0f), vm.status_toast,
                     DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     } else {
-      const std::wstring footer_hint =
-          vm.config.close_to_tray
-              ? L"OPENMIC STUDIO v1.0.0  \u00B7  MINIMIZE [_] OR CLOSE [X] HIDES TO SYSTEM TRAY"
-              : L"OPENMIC STUDIO v1.0.0  \u00B7  MINIMIZE [_] HIDES TO TRAY  \u00B7  CLOSE [X] "
-                L"QUITS APP";
+      const std::wstring footer_hint = vm.config.close_to_tray
+                                           ? L"OPENMIC STUDIO v1.0.0  \u00B7  MINIMIZE [_] TO "
+                                             L"TASKBAR  \u00B7  CLOSE [X] HIDES TO SYSTEM TRAY"
+                                           : L"OPENMIC STUDIO v1.0.0  \u00B7  MINIMIZE [_] TO "
+                                             L"TASKBAR  \u00B7  CLOSE [X] QUITS APP";
       draw_text_gdi(chrome.dc, impl_->f_mono_tiny, rgb(0x6E, 0x6E, 0x68),
                     srect(18.0f, 738.0f, 646.0f, 20.0f), footer_hint,
                     DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);

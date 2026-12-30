@@ -54,8 +54,11 @@ constexpr UINT kMsgCaptureCancelledCheck = WM_APP + 6;
 constexpr UINT kMsgBindDone = WM_APP + 7;
 constexpr UINT kMsgAddGameDone = WM_APP + 8;
 constexpr UINT kMsgQuitApp = WM_APP + 9;
+constexpr UINT kMsgReconcilePower = WM_APP + 10;
 constexpr UINT_PTR kTimerPostBootTrim = 1;
 constexpr UINT_PTR kTimerForegroundScopeCheck = 2;
+constexpr UINT_PTR kTimerStandbyGrace = 3;
+constexpr UINT kStandbyGraceMs = 3000;
 
 constexpr double kPi = 3.14159265358979323846;
 
@@ -643,6 +646,11 @@ struct AppRuntime {
   AppWindow app_window;
 
   HWND dispatch_hwnd = nullptr;
+  bool runtime_ready = false;
+  bool studio_active_on_screen = false;
+  bool mic_capturing = false;
+  bool standby_grace_armed = false;
+  UINT current_fg_poll_ms = 0;
 
   HANDLE instance_mutex = nullptr;
   HANDLE show_event = nullptr;
@@ -651,12 +659,110 @@ struct AppRuntime {
   HANDLE ipc_stop_event = nullptr;
   std::thread ipc_thread;
 
-  AppRuntime() : key_controller(nullptr, /*dry_run=*/false), sound_player(/*dry_run=*/false) {}
+  AppRuntime()
+      : key_controller(nullptr, /*dry_run=*/false),
+        sound_player(/*dry_run=*/false, /*initial_standby=*/true) {}
 
   void post_dispatch(UINT msg, WPARAM wp = 0, LPARAM lp = 0) const {
     if (dispatch_hwnd != nullptr) {
       PostMessageW(dispatch_hwnd, msg, wp, lp);
     }
+  }
+
+  void start_mic_capture_on_ui_thread() {
+    if (mic_capturing) {
+      return;
+    }
+    telemetry.mic_standby.store(false, std::memory_order_release);
+    mic_capturing = audio_capture.start(
+        config.audio_device_id, config.channel_mode,
+        [this](const float* samples, size_t count, uint32_t sample_rate) {
+          handle_audio_frame(samples, count, sample_rate);
+        },
+        [this](bool connected, const std::wstring& device_name) {
+          telemetry.device_connected.store(connected, std::memory_order_release);
+          telemetry.set_active_device_name(device_name);
+        });
+  }
+
+  void update_foreground_poll_timer() {
+    if (dispatch_hwnd == nullptr) {
+      return;
+    }
+    const bool deep_desktop_idle = !mic_capturing && !studio_active_on_screen &&
+                                   key_controller.is_focused_excluded_desktop_app();
+    const UINT desired_ms = deep_desktop_idle ? 2000u : 500u;
+    if (desired_ms == current_fg_poll_ms) {
+      return;
+    }
+    current_fg_poll_ms = desired_ms;
+    const ULONG tolerance = deep_desktop_idle ? TIMERV_DEFAULT_COALESCING : 0u;
+    if (SetCoalescableTimer(dispatch_hwnd, kTimerForegroundScopeCheck, desired_ms, nullptr,
+                            tolerance) == 0) {
+      SetTimer(dispatch_hwnd, kTimerForegroundScopeCheck, desired_ms, nullptr);
+    }
+  }
+
+  void reconcile_power_state_on_ui_thread(bool allow_grace_on_sleep) {
+    const bool want_audio = studio_active_on_screen || (config.focus_scope == FocusScope::Global) ||
+                            key_controller.is_game_session_active();
+    if (want_audio) {
+      if (standby_grace_armed && dispatch_hwnd != nullptr) {
+        KillTimer(dispatch_hwnd, kTimerStandbyGrace);
+        standby_grace_armed = false;
+      }
+      sound_player.set_standby(false);
+      sound_player.set_keep_warm(studio_active_on_screen);
+      if (!mic_capturing) {
+        start_mic_capture_on_ui_thread();
+      } else {
+        telemetry.mic_standby.store(false, std::memory_order_release);
+      }
+      app_window.update_tray_state(telemetry.muted.load(std::memory_order_relaxed),
+                                   telemetry.transmitting.load(std::memory_order_relaxed),
+                                   /*standby=*/false);
+      update_foreground_poll_timer();
+      return;
+    }
+
+    sound_player.set_keep_warm(false);
+    if (mic_capturing) {
+      if (allow_grace_on_sleep && dispatch_hwnd != nullptr) {
+        if (!standby_grace_armed) {
+          SetTimer(dispatch_hwnd, kTimerStandbyGrace, kStandbyGraceMs, nullptr);
+          standby_grace_armed = true;
+        }
+        update_foreground_poll_timer();
+        return;
+      }
+      if (standby_grace_armed && dispatch_hwnd != nullptr) {
+        KillTimer(dispatch_hwnd, kTimerStandbyGrace);
+        standby_grace_armed = false;
+      }
+      audio_capture.stop();
+      mic_capturing = false;
+      key_controller.set_voice_active(false);
+      // Audio thread has joined above, so resetting VAD & scratch state is race-free.
+      vad_params_dirty.store(false, std::memory_order_relaxed);
+      vad_cal_request.store(false, std::memory_order_relaxed);
+      vad.reset();
+      vad.set_params(vad_params_from_config(config));
+      wave_accum_ms = 0.0f;
+      wave_peak_db = -96.0f;
+      telemetry.reset_live_meters();
+      telemetry.mic_standby.store(true, std::memory_order_release);
+      sound_player.set_standby(true);
+      app_window.update_tray_state(telemetry.muted.load(std::memory_order_relaxed), false,
+                                   /*standby=*/true);
+      sync_hud_on_ui_thread();
+      trim_process_working_set();
+    } else {
+      telemetry.mic_standby.store(true, std::memory_order_release);
+      sound_player.set_standby(true);
+      app_window.update_tray_state(telemetry.muted.load(std::memory_order_relaxed), false,
+                                   /*standby=*/true);
+    }
+    update_foreground_poll_timer();
   }
 
   void sync_hud_on_ui_thread() {
@@ -709,6 +815,9 @@ struct AppRuntime {
     }
 
     sync_hud_on_ui_thread();
+    if (runtime_ready) {
+      reconcile_power_state_on_ui_thread(/*allow_grace_on_sleep=*/false);
+    }
   }
 
   void handle_audio_frame(const float* samples, size_t count, uint32_t sample_rate) {
@@ -932,6 +1041,12 @@ struct AppRuntime {
         PostQuitMessage(0);
         return 0;
 
+      case kMsgReconcilePower:
+        if (runtime_ready) {
+          reconcile_power_state_on_ui_thread(wp != 0);
+        }
+        return 0;
+
       case WM_TIMER:
         if (wp == kTimerPostBootTrim) {
           KillTimer(hwnd, kTimerPostBootTrim);
@@ -942,6 +1057,15 @@ struct AppRuntime {
         }
         if (wp == kTimerForegroundScopeCheck) {
           key_controller.refresh_foreground_window();
+          update_foreground_poll_timer();
+          return 0;
+        }
+        if (wp == kTimerStandbyGrace) {
+          KillTimer(hwnd, kTimerStandbyGrace);
+          standby_grace_armed = false;
+          if (runtime_ready) {
+            reconcile_power_state_on_ui_thread(/*allow_grace_on_sleep=*/false);
+          }
           return 0;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1026,16 +1150,20 @@ struct AppRuntime {
       ipc_thread.join();
     }
 
+    runtime_ready = false;
     audio_capture.stop();
+    mic_capturing = false;
     key_controller.force_release_ptt();
     key_controller.stop_hooks();
     g_live_key_controller.store(nullptr, std::memory_order_release);
 
     sound_player.set_keep_warm(false);
+    sound_player.set_standby(true);
     hud_overlay.destroy();
     app_window.destroy();
 
     if (dispatch_hwnd != nullptr) {
+      KillTimer(dispatch_hwnd, kTimerStandbyGrace);
       KillTimer(dispatch_hwnd, kTimerForegroundScopeCheck);
       KillTimer(dispatch_hwnd, kTimerPostBootTrim);
       DestroyWindow(dispatch_hwnd);
@@ -1165,11 +1293,18 @@ int run_gui(HINSTANCE hinst, bool cli_minimized) {
   };
   callbacks.on_cycle_device = [rt = runtime.get()]() { rt->cycle_audio_device_on_ui_thread(); };
   callbacks.on_studio_visibility_changed = [rt = runtime.get()](bool vis) {
-    rt->sound_player.set_keep_warm(vis);
+    rt->studio_active_on_screen = vis;
+    if (rt->runtime_ready) {
+      rt->reconcile_power_state_on_ui_thread(/*allow_grace_on_sleep=*/false);
+    }
   };
   callbacks.on_quit = [rt = runtime.get()]() { rt->post_dispatch(kMsgQuitApp); };
 
   const bool start_minimized = cli_minimized || runtime->config.start_minimized;
+  runtime->studio_active_on_screen = !start_minimized;
+  runtime->telemetry.mic_standby.store(
+      start_minimized && runtime->config.focus_scope != FocusScope::Global,
+      std::memory_order_release);
   if (!runtime->app_window.create(runtime->hinst, runtime->config, runtime->telemetry,
                                   std::move(callbacks), start_minimized)) {
     runtime->shutdown();
@@ -1180,8 +1315,9 @@ int run_gui(HINSTANCE hinst, bool cli_minimized) {
       [rt = runtime.get()](bool now_muted) {
         rt->telemetry.muted.store(now_muted, std::memory_order_release);
         rt->sound_player.play(now_muted ? CueType::Mute : CueType::Unmute);
-        rt->app_window.update_tray_state(
-            now_muted, rt->telemetry.transmitting.load(std::memory_order_relaxed));
+        rt->app_window.update_tray_state(now_muted,
+                                         rt->telemetry.transmitting.load(std::memory_order_relaxed),
+                                         rt->telemetry.mic_standby.load(std::memory_order_relaxed));
         rt->post_dispatch(kMsgSyncHud);
       },
       [rt = runtime.get()](bool now_transmitting) {
@@ -1190,7 +1326,8 @@ int run_gui(HINSTANCE hinst, bool cli_minimized) {
           rt->sound_player.play(now_transmitting ? CueType::PttOpen : CueType::PttClose);
         }
         rt->app_window.update_tray_state(rt->telemetry.muted.load(std::memory_order_relaxed),
-                                         now_transmitting);
+                                         now_transmitting,
+                                         rt->telemetry.mic_standby.load(std::memory_order_relaxed));
         rt->post_dispatch(kMsgSyncHud);
       },
       [rt = runtime.get()](bool scope_ok, const std::wstring& exe_name) {
@@ -1198,22 +1335,17 @@ int run_gui(HINSTANCE hinst, bool cli_minimized) {
         rt->telemetry.scope_active.store(scope_ok, std::memory_order_release);
         rt->telemetry.focused_fullscreen.store(rt->key_controller.is_fullscreen_focused(),
                                                std::memory_order_release);
+        rt->post_dispatch(kMsgReconcilePower, 1);
         rt->post_dispatch(kMsgSyncHud);
       });
 
-  runtime->key_controller.start_hooks();
+  // Synchronously inspect the initial foreground window before installing hooks so standby boot
+  // avoids installing WH_KEYBOARD_LL or starting WASAPI capture when idle on the desktop.
   runtime->key_controller.refresh_foreground_window();
+  runtime->key_controller.start_hooks();
+  runtime->runtime_ready = true;
   runtime->sync_hud_on_ui_thread();
-  SetTimer(runtime->dispatch_hwnd, kTimerForegroundScopeCheck, 500, nullptr);
-  runtime->audio_capture.start(
-      runtime->config.audio_device_id, runtime->config.channel_mode,
-      [rt = runtime.get()](const float* samples, size_t count, uint32_t sample_rate) {
-        rt->handle_audio_frame(samples, count, sample_rate);
-      },
-      [rt = runtime.get()](bool connected, const std::wstring& device_name) {
-        rt->telemetry.device_connected.store(connected, std::memory_order_release);
-        rt->telemetry.set_active_device_name(device_name);
-      });
+  runtime->reconcile_power_state_on_ui_thread(/*allow_grace_on_sleep=*/false);
 
   runtime->start_ipc_thread();
 

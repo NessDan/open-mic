@@ -42,6 +42,8 @@ enum class TrayVisualState {
   Listening = 0,
   Transmitting = 1,
   Muted = 2,
+  Standby = 3,
+  MutedStandby = 4,
 };
 
 inline float clamp01(float v) { return std::clamp(v, 0.0f, 1.0f); }
@@ -150,10 +152,14 @@ HICON create_procedural_tray_icon(TrayVisualState state) {
     bg_col = {0xFF / 255.0f, 0x5C / 255.0f, 0x00 / 255.0f, 1.0f};
     ring_col = {0xFF / 255.0f, 0x8C / 255.0f, 0x42 / 255.0f, 1.0f};
     mic_col = {1.0f, 1.0f, 1.0f, 1.0f};
-  } else if (state == TrayVisualState::Muted) {
+  } else if (state == TrayVisualState::Muted || state == TrayVisualState::MutedStandby) {
     bg_col = {0x26 / 255.0f, 0x13 / 255.0f, 0x15 / 255.0f, 1.0f};
     ring_col = {0xE5 / 255.0f, 0x48 / 255.0f, 0x4D / 255.0f, 1.0f};
     mic_col = {0xB8 / 255.0f, 0xB4 / 255.0f, 0xB4 / 255.0f, 1.0f};
+  } else if (state == TrayVisualState::Standby) {
+    bg_col = {0x1A / 255.0f, 0x1A / 255.0f, 0x19 / 255.0f, 1.0f};
+    ring_col = {0x5C / 255.0f, 0x63 / 255.0f, 0x60 / 255.0f, 1.0f};
+    mic_col = {0xB4 / 255.0f, 0xB4 / 255.0f, 0xAE / 255.0f, 1.0f};
   }
 
   for (int y = 0; y < kSize; ++y) {
@@ -209,7 +215,7 @@ HICON create_procedural_tray_icon(TrayVisualState state) {
       }
 
       // Bold crimson diagonal slash when muted.
-      if (state == TrayVisualState::Muted) {
+      if (state == TrayVisualState::Muted || state == TrayVisualState::MutedStandby) {
         const float d_slash_cut = sdf_capsule(fx, fy, 7.2f, 24.8f, 24.8f, 7.2f, 2.7f);
         if (d_slash_cut < 1.0f && outer > 0.0f) {
           px = over(px, {bg_col.r, bg_col.g, bg_col.b, clamp01(0.5f - d_slash_cut) * outer});
@@ -266,6 +272,8 @@ struct AppWindow::Impl {
   std::vector<UiTooltipRegion> tooltip_regions;
   float dpi_scale = 1.0f;
   bool visible = false;
+  bool minimized = false;
+  bool studio_active_reported = false;
   bool mouse_tracked = false;
   ControlId hovered_control = ControlId::None;
   ControlId active_drag_control = ControlId::None;
@@ -325,6 +333,7 @@ struct AppWindow::Impl {
   HICON icon_listening = nullptr;
   HICON icon_tx = nullptr;
   HICON icon_muted = nullptr;
+  HICON icon_standby = nullptr;
   bool tray_added = false;
   TrayVisualState tray_state = TrayVisualState::Listening;
   UINT msg_taskbar_created = 0;
@@ -339,6 +348,7 @@ struct AppWindow::Impl {
     kill(icon_listening);
     kill(icon_tx);
     kill(icon_muted);
+    kill(icon_standby);
   }
 
   HICON icon_for_state(TrayVisualState s) const {
@@ -346,7 +356,10 @@ struct AppWindow::Impl {
       case TrayVisualState::Transmitting:
         return icon_tx;
       case TrayVisualState::Muted:
+      case TrayVisualState::MutedStandby:
         return icon_muted;
+      case TrayVisualState::Standby:
+        return icon_standby;
       case TrayVisualState::Listening:
         return icon_listening;
     }
@@ -356,13 +369,27 @@ struct AppWindow::Impl {
   const wchar_t* tooltip_for_state(TrayVisualState s) const {
     switch (s) {
       case TrayVisualState::Transmitting:
-        return L"OpenMic — Transmitting";
+        return L"OpenMic \u2014 Transmitting";
       case TrayVisualState::Muted:
-        return L"OpenMic — Muted";
+        return L"OpenMic \u2014 Muted";
+      case TrayVisualState::Standby:
+        return L"OpenMic \u2014 Standby (Mic Off)";
+      case TrayVisualState::MutedStandby:
+        return L"OpenMic \u2014 Muted (Mic Off)";
       case TrayVisualState::Listening:
-        return L"OpenMic — Listening";
+        return L"OpenMic \u2014 Listening";
     }
     return L"OpenMic";
+  }
+
+  void notify_studio_active_if_changed() {
+    const bool now_active = visible && !minimized;
+    if (now_active != studio_active_reported) {
+      studio_active_reported = now_active;
+      if (callbacks.on_studio_visibility_changed) {
+        callbacks.on_studio_visibility_changed(now_active);
+      }
+    }
   }
 
   void add_or_update_tray(TrayVisualState state, bool force_add) {
@@ -447,7 +474,7 @@ struct AppWindow::Impl {
   }
 
   void render_frame(bool force_full = true) {
-    if (!visible || hwnd == nullptr) return;
+    if (!visible || minimized || hwnd == nullptr) return;
 
     dpi_scale = query_dpi_scale(hwnd);
     const int phys_w =
@@ -961,9 +988,8 @@ struct AppWindow::Impl {
         std::max(1, static_cast<int>(std::lround(UiRenderer::kLogicalHeight * dpi_scale)));
     surface.create(phys_w, phys_h);
     visible = true;
-    if (callbacks.on_studio_visibility_changed) {
-      callbacks.on_studio_visibility_changed(true);
-    }
+    minimized = false;
+    notify_studio_active_if_changed();
     render_frame();
     SetTimer(hwnd, kTimerUiRefresh, kRefreshIntervalMs, nullptr);
     ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
@@ -975,9 +1001,8 @@ struct AppWindow::Impl {
     KillTimer(hwnd, kTimerUiRefresh);
     ShowWindow(hwnd, SW_HIDE);
     visible = false;
-    if (callbacks.on_studio_visibility_changed) {
-      callbacks.on_studio_visibility_changed(false);
-    }
+    minimized = false;
+    notify_studio_active_if_changed();
     hovered_control = ControlId::None;
     active_drag_control = ControlId::None;
     hovered_tooltip = TooltipTarget::None;
@@ -1015,7 +1040,7 @@ struct AppWindow::Impl {
       case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(hwnd, &ps);
-        if (visible && surface.valid()) {
+        if (visible && !minimized && surface.valid()) {
           const int x = std::max(0, static_cast<int>(ps.rcPaint.left));
           const int y = std::max(0, static_cast<int>(ps.rcPaint.top));
           const int w = std::min(surface.width, static_cast<int>(ps.rcPaint.right)) - x;
@@ -1035,7 +1060,7 @@ struct AppWindow::Impl {
       }
 
       case WM_MOUSEMOVE: {
-        if (!visible) return 0;
+        if (!visible || minimized) return 0;
         if (!mouse_tracked) {
           TRACKMOUSEEVENT tme{};
           tme.cbSize = sizeof(tme);
@@ -1097,7 +1122,7 @@ struct AppWindow::Impl {
         break;
 
       case WM_LBUTTONDOWN: {
-        if (!visible) return 0;
+        if (!visible || minimized) return 0;
         const float mx = static_cast<float>(GET_X_LPARAM(lparam));
         const float my = static_cast<float>(GET_Y_LPARAM(lparam));
         const ControlId hit = UiRenderer::hit_test(hit_regions, mx, my);
@@ -1125,7 +1150,7 @@ struct AppWindow::Impl {
         break;
 
       case WM_RBUTTONDOWN: {
-        if (!visible || active_drag_control != ControlId::None) return 0;
+        if (!visible || minimized || active_drag_control != ControlId::None) return 0;
         const float mx = static_cast<float>(GET_X_LPARAM(lparam));
         const float my = static_cast<float>(GET_Y_LPARAM(lparam));
         handle_right_click(mx, my);
@@ -1133,7 +1158,7 @@ struct AppWindow::Impl {
       }
 
       case WM_MOUSEWHEEL: {
-        if (!visible || active_drag_control != ControlId::None) return 0;
+        if (!visible || minimized || active_drag_control != ControlId::None) return 0;
         POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
         ScreenToClient(hwnd, &pt);
         const ControlId hit =
@@ -1171,22 +1196,45 @@ struct AppWindow::Impl {
           SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, client.right - client.left,
                        client.bottom - client.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        if (visible) {
+        if (visible && !minimized) {
           render_frame();
         }
         return 0;
       }
 
-      case WM_SYSCOMMAND:
-        if ((wparam & 0xFFF0u) == SC_MINIMIZE) {
-          hide_to_tray_impl();
-          return 0;
-        }
-        break;
-
       case WM_SIZE:
         if (wparam == SIZE_MINIMIZED) {
-          hide_to_tray_impl();
+          minimized = true;
+          KillTimer(hwnd, kTimerUiRefresh);
+          hovered_control = ControlId::None;
+          active_drag_control = ControlId::None;
+          hovered_tooltip = TooltipTarget::None;
+          tooltip_hover_since_ms = 0;
+          tooltip_last_shown_ms = 0;
+          mouse_tracked = false;
+          if (GetCapture() == hwnd) {
+            ReleaseCapture();
+          }
+          surface.destroy();
+          hit_regions.clear();
+          tooltip_regions.clear();
+          last_frame_digest = {};
+          renderer.release_caches();
+          notify_studio_active_if_changed();
+          trim_working_set();
+          return 0;
+        }
+        if ((wparam == SIZE_RESTORED || wparam == SIZE_MAXIMIZED) && visible && minimized) {
+          minimized = false;
+          notify_studio_active_if_changed();
+          dpi_scale = query_dpi_scale(hwnd);
+          const int phys_w =
+              std::max(1, static_cast<int>(std::lround(UiRenderer::kLogicalWidth * dpi_scale)));
+          const int phys_h =
+              std::max(1, static_cast<int>(std::lround(UiRenderer::kLogicalHeight * dpi_scale)));
+          surface.create(phys_w, phys_h);
+          render_frame();
+          SetTimer(hwnd, kTimerUiRefresh, kRefreshIntervalMs, nullptr);
           return 0;
         }
         break;
@@ -1202,7 +1250,7 @@ struct AppWindow::Impl {
         return 0;
 
       case kMsgRefreshUi:
-        if (visible) {
+        if (visible && !minimized) {
           render_frame();
         }
         return 0;
@@ -1304,6 +1352,7 @@ bool AppWindow::create(HINSTANCE hinst, const AppConfig& initial_cfg, SharedTele
   impl_->icon_listening = create_procedural_tray_icon(TrayVisualState::Listening);
   impl_->icon_tx = create_procedural_tray_icon(TrayVisualState::Transmitting);
   impl_->icon_muted = create_procedural_tray_icon(TrayVisualState::Muted);
+  impl_->icon_standby = create_procedural_tray_icon(TrayVisualState::Standby);
 
   HICON app_icon_big = static_cast<HICON>(LoadImageW(impl_->hinst, MAKEINTRESOURCEW(101),
                                                      IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
@@ -1392,9 +1441,12 @@ bool AppWindow::create(HINSTANCE hinst, const AppConfig& initial_cfg, SharedTele
 
   const bool muted = telemetry.muted.load(std::memory_order_relaxed);
   const bool tx = telemetry.transmitting.load(std::memory_order_relaxed);
+  const bool standby = telemetry.mic_standby.load(std::memory_order_relaxed);
   const TrayVisualState init_state =
-      muted ? TrayVisualState::Muted
-            : (tx ? TrayVisualState::Transmitting : TrayVisualState::Listening);
+      muted     ? (standby ? TrayVisualState::MutedStandby : TrayVisualState::Muted)
+      : tx      ? TrayVisualState::Transmitting
+      : standby ? TrayVisualState::Standby
+                : TrayVisualState::Listening;
   impl_->add_or_update_tray(init_state, true);
 
   if (start_minimized) {
@@ -1413,11 +1465,13 @@ void AppWindow::hide_studio_to_tray() {
   if (impl_) impl_->hide_to_tray_impl();
 }
 
-void AppWindow::update_tray_state(bool muted, bool transmitting) {
+void AppWindow::update_tray_state(bool muted, bool transmitting, bool standby) {
   if (!impl_ || impl_->hwnd == nullptr) return;
-  const TrayVisualState next = muted          ? TrayVisualState::Muted
-                               : transmitting ? TrayVisualState::Transmitting
-                                              : TrayVisualState::Listening;
+  const TrayVisualState next =
+      muted          ? (standby ? TrayVisualState::MutedStandby : TrayVisualState::Muted)
+      : transmitting ? TrayVisualState::Transmitting
+      : standby      ? TrayVisualState::Standby
+                     : TrayVisualState::Listening;
   if (GetCurrentThreadId() == impl_->ui_thread_id) {
     impl_->add_or_update_tray(next, false);
   } else {
@@ -1432,7 +1486,7 @@ void AppWindow::sync_config(const AppConfig& cfg) {
   ReleaseSRWLockExclusive(&impl_->state_lock);
   if (impl_->hwnd != nullptr) {
     if (GetCurrentThreadId() == impl_->ui_thread_id) {
-      if (impl_->visible) impl_->render_frame();
+      if (impl_->visible && !impl_->minimized) impl_->render_frame();
     } else {
       PostMessageW(impl_->hwnd, kMsgRefreshUi, 0, 0);
     }
@@ -1444,7 +1498,7 @@ void AppWindow::set_status_toast(const std::wstring& msg) {
   impl_->set_toast_internal(msg);
   if (impl_->hwnd != nullptr) {
     if (GetCurrentThreadId() == impl_->ui_thread_id) {
-      if (impl_->visible) impl_->render_frame();
+      if (impl_->visible && !impl_->minimized) impl_->render_frame();
     } else {
       PostMessageW(impl_->hwnd, kMsgRefreshUi, 0, 0);
     }
@@ -1459,7 +1513,7 @@ void AppWindow::notify_key_capture_state(bool ptt, bool mute) {
   ReleaseSRWLockExclusive(&impl_->state_lock);
   if (impl_->hwnd != nullptr) {
     if (GetCurrentThreadId() == impl_->ui_thread_id) {
-      if (impl_->visible) impl_->render_frame();
+      if (impl_->visible && !impl_->minimized) impl_->render_frame();
     } else {
       PostMessageW(impl_->hwnd, kMsgRefreshUi, 0, 0);
     }
@@ -1481,12 +1535,9 @@ void AppWindow::destroy() {
   impl_->tooltip_regions.clear();
   impl_->renderer.release_caches();
   impl_->free_icons();
-  if (impl_->visible) {
-    impl_->visible = false;
-    if (impl_->callbacks.on_studio_visibility_changed) {
-      impl_->callbacks.on_studio_visibility_changed(false);
-    }
-  }
+  impl_->visible = false;
+  impl_->minimized = false;
+  impl_->notify_studio_active_if_changed();
   impl_->telemetry = nullptr;
 }
 

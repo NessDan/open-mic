@@ -478,9 +478,10 @@ struct SoundPlayer::Impl {
   std::array<std::vector<uint8_t>, kCueCount> buffers;
   std::array<std::vector<float>, kCueCount> float_cues;
 
-  // Pending trigger & Studio keep-warm handoff to render thread.
+  // Pending trigger, Studio keep-warm, and idle standby handoff to render thread.
   bool has_pending_cue = false;
   bool keep_warm = false;
+  bool standby = false;
   CueType pending_cue = CueType::Unmute;
   std::vector<float> pending_samples;
 
@@ -759,6 +760,11 @@ struct SoundPlayer::Impl {
       return keep_warm;
     };
 
+    auto read_standby = [&]() -> bool {
+      std::lock_guard<std::mutex> lock(mutex);
+      return standby;
+    };
+
     auto is_endpoint_already_playing = [&]() -> bool {
       if (endpoint_meter == nullptr) {
         return false;
@@ -776,9 +782,11 @@ struct SoundPlayer::Impl {
         enumerator != nullptr) {
       notify_client = new RenderNotificationClient(reroute_event);
       enumerator->RegisterEndpointNotificationCallback(notify_client);
-      // Pre-initialize the default render endpoint once and keep it Stopped while idle:
+      // Pre-initialize the default render endpoint unless starting directly in standby:
       // eliminates cold APO/session setup latency while holding zero OS sleep locks.
-      open_client();
+      if (!read_standby()) {
+        open_client();
+      }
     }
 
     auto start_stream_once = [&]() -> HRESULT {
@@ -799,6 +807,10 @@ struct SoundPlayer::Impl {
           break;
         }
         if (w == WAIT_OBJECT_0 + 2) {
+          if (read_standby() && !read_keep_warm()) {
+            release_client();
+            continue;
+          }
           open_client();
           if (!read_keep_warm()) {
             continue;
@@ -808,10 +820,16 @@ struct SoundPlayer::Impl {
         }
 
         const bool want_warm = read_keep_warm();
+        const bool in_standby = read_standby();
         CueType cue = CueType::Unmute;
         const bool have_cue = consume_pending_cue(cue, trigger_samples);
         if (!have_cue && !want_warm) {
           mixer.set_keep_warm(false);
+          if (in_standby) {
+            release_client();
+          } else if (audio_client == nullptr) {
+            open_client();
+          }
           continue;
         }
         if (audio_client == nullptr && !open_client()) {
@@ -858,6 +876,10 @@ struct SoundPlayer::Impl {
           const bool want_warm = read_keep_warm();
           mixer.set_keep_warm(want_warm);
           const bool was_active = mixer.is_active();
+          if (!was_active && !want_warm && read_standby()) {
+            release_client();
+            continue;
+          }
           if (open_client() && was_active) {
             if (SUCCEEDED(start_stream_once())) {
               stream_started = true;
@@ -905,6 +927,9 @@ struct SoundPlayer::Impl {
           audio_client->Stop();
           audio_client->Reset();
           stream_started = false;
+          if (read_standby() && !read_keep_warm()) {
+            release_client();
+          }
         }
       }
     }
@@ -934,8 +959,9 @@ struct SoundPlayer::Impl {
 // SoundPlayer
 // ============================================================================
 
-SoundPlayer::SoundPlayer(bool dry_run) : impl_(std::make_unique<Impl>()) {
+SoundPlayer::SoundPlayer(bool dry_run, bool initial_standby) : impl_(std::make_unique<Impl>()) {
   impl_->dry_run = dry_run;
+  impl_->standby = initial_standby;
   configure(75, false);
   if (!dry_run) {
     impl_->start_render_thread();
@@ -1000,6 +1026,30 @@ void SoundPlayer::set_keep_warm(bool keep_warm) {
   if (wake != nullptr) {
     SetEvent(wake);
   }
+}
+
+void SoundPlayer::set_standby(bool standby) {
+  HANDLE wake = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->standby == standby) {
+      return;
+    }
+    impl_->standby = standby;
+    if (impl_->dry_run) {
+      return;
+    }
+    wake = impl_->wake_event;
+  }
+
+  if (wake != nullptr) {
+    SetEvent(wake);
+  }
+}
+
+bool SoundPlayer::is_standby() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->standby;
 }
 
 void SoundPlayer::play(CueType cue) {

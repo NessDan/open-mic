@@ -66,10 +66,15 @@ class KeyController {
   bool is_target_focused() const;
   bool is_fullscreen_focused() const;
   bool is_scope_active() const;
+  bool is_game_session_active() const;
+  bool is_focused_excluded_desktop_app() const;
+  bool is_keyboard_hook_desired() const;
+  bool is_mouse_hook_desired() const;
 
   void refresh_foreground_window();
   void set_focused_exe_for_test(const std::wstring& exe_name);
   void set_focused_window_for_test(const std::wstring& exe_name, bool is_fullscreen);
+  void clear_latched_game_for_test();
 
   bool handle_key_event(const KeyEventInput& ev);
 

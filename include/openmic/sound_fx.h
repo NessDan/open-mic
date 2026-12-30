@@ -63,7 +63,7 @@ class CueStreamMixer {
 
 class SoundPlayer {
  public:
-  explicit SoundPlayer(bool dry_run = false);
+  explicit SoundPlayer(bool dry_run = false, bool initial_standby = false);
   ~SoundPlayer();
 
   SoundPlayer(const SoundPlayer&) = delete;
@@ -72,6 +72,8 @@ class SoundPlayer {
   void configure(int volume_pct, bool ptt_click_enabled, const std::wstring& custom_mute_wav = L"",
                  const std::wstring& custom_unmute_wav = L"");
   void set_keep_warm(bool keep_warm);
+  void set_standby(bool standby);
+  bool is_standby() const;
   void play(CueType cue);
   bool is_dry_run() const;
   const std::vector<uint8_t>& wav_bytes(CueType cue) const;

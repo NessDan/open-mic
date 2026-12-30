@@ -67,6 +67,7 @@ struct SharedTelemetry {
   std::atomic<float> calibration_progress{0.0f};
   std::atomic<uint64_t> click_rejected_until_ms{0};
   std::atomic<bool> device_connected{false};
+  std::atomic<bool> mic_standby{false};
   std::atomic<bool> scope_active{false};
   std::atomic<bool> focused_fullscreen{false};
   std::atomic<int> bind_countdown_sec{0};
@@ -99,6 +100,20 @@ struct SharedTelemetry {
     for (size_t i = 0; i < kWaveformSize; ++i) {
       out_samples[i] = waveform_db[i].load(std::memory_order_relaxed);
     }
+  }
+
+  void reset_live_meters() noexcept {
+    current_db.store(-96.0f, std::memory_order_relaxed);
+    peak_db.store(-96.0f, std::memory_order_relaxed);
+    voice_confidence.store(0.0f, std::memory_order_relaxed);
+    calibrating.store(false, std::memory_order_relaxed);
+    calibration_progress.store(0.0f, std::memory_order_relaxed);
+    click_rejected_until_ms.store(0, std::memory_order_relaxed);
+    device_connected.store(false, std::memory_order_release);
+    for (auto& sample : waveform_db) {
+      sample.store(-96.0f, std::memory_order_relaxed);
+    }
+    waveform_write_idx.store(0, std::memory_order_release);
   }
 
   void set_active_device_name(const std::wstring& name) {
