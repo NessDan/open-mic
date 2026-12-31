@@ -96,14 +96,15 @@ jobs:
             & gh release upload $tag $msiPath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            $notes = @"
-## OpenMic $tag
-
-Automated Windows x64 Release build.
-
-- **Installer:** ``$msiName`` (per-user no-UAC MSI)
-- **SHA-256:** ``$sha256``
-"@
+            $bt = [char]96
+            $notes = @(
+              "## OpenMic $tag"
+              ""
+              "Automated Windows x64 Release build."
+              ""
+              "- **Installer:** $bt$msiName$bt (per-user no-UAC MSI)"
+              "- **SHA-256:** $bt$sha256$bt"
+            ) -join "`n"
             & gh release create $tag $msiPath --title "OpenMic $tag" --notes $notes
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
