@@ -34,7 +34,7 @@ $needBuild = $Rebuild -or (-not (Test-Path -LiteralPath $ExePath)) -or
 
 if ($needBuild) {
     if (-not (Test-Path -LiteralPath (Join-Path $BuildDir "CMakeCache.txt"))) {
-        & cmake -B $BuildDir -G "Visual Studio 17 2022" -A x64
+        & cmake -B $BuildDir -A x64
         if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
     }
     & cmake --build $BuildDir --config Release --target open-mic openmic_msi_ca openmic_make_msi

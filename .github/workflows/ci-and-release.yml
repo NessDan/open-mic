@@ -16,11 +16,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Configure CMake (Visual Studio 2022 x64)
+      - name: Configure CMake (MSVC x64)
         shell: pwsh
-        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+        run: cmake -B build -A x64
 
       - name: Build Release
         shell: pwsh
@@ -62,7 +62,7 @@ jobs:
           "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: open-mic-win-x64-${{ steps.msi.outputs.version }}
           path: |
