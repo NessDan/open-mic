@@ -2,7 +2,10 @@
 param(
     [Parameter()]
     [ValidatePattern('^\d+\.\d+\.\d+([\-+][0-9A-Za-z\.-]+)?$')]
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.1.0",
+
+    [Parameter()]
+    [switch]$SkipWingetSubmit
 )
 
 Set-StrictMode -Version Latest
@@ -242,29 +245,27 @@ $releaseNotesTemplate = @'
 
 Ultra-lightweight native Windows (C++20 Win32) voice-activated Push-to-Talk utility built for competitive games (Deadlock, CS2, Overwatch, Valorant, Apex Legends, Marvel Rivals).
 
-### Highlights
-- **Smart Click-Filtering DSP VAD:** Zero-allocation 80 Hz high-pass filter, vocal-band vs. high-frequency transient ratio, mechanical click rejection, dual-threshold hysteresis, hold tail, max-hold watchdog, and 3-second ambient auto-calibration.
-- **Game-Safe Input Engine:** Lock-free keyboard hook with on-demand mouse hook, Focus-Scoped Target Games matching, same-key PTT/Mute swallow, printable-key Chat-Guard (`Enter`/`Esc`), hold-to-cough-mute, and crash/shutdown key-release safety.
-- **Pre-Warmed WASAPI Audio Cues & Click-Through Corner HUD:** Built-in 48 kHz stereo PCM chimes (custom `.wav` supported) and a premultiplied-ARGB corner HUD pill (`Off` / `Muted Only` / `Always`).
-- **Studio UX:** Hardware dark studio UI with real-time oscilloscope, hover tooltips, scroll-wheel slider fine-tuning, right-click default reset / target undo, and CLI automation (`--minimized`, `--toggle-mute`, `--quit`, `--version`, `--self-test`).
+### What's New in {{TAG}}
+- **Zero-Wake Desktop Standby & No Desktop Mic Icon:** Automatically stops microphone capture (`WasapiCapture`) and releases idle speaker endpoints whenever Studio is closed/minimized and no game is running—eliminating the Windows taskbar "Microphone in use" icon and Bluetooth HFP call-mode lock while keeping the mic warm across quick `Alt+Tab`s until your game process exits.
+- **On-Demand Keyboard & Mouse Hooks:** Both `WH_KEYBOARD_LL` and `WH_MOUSE_LL` now unhook completely during desktop standby and only attach when a game session, `Global` scope, or keybind capture is active.
+- **Fullscreen Auto-Detect + Windowed Target Games:** Defaults to **Fullscreen** scope, auto-detecting fullscreen and borderless games (plus your **Target Games** list even in windowed mode) while ignoring the Windows desktop, browsers, Discord, and media players, and hiding the corner HUD pill on desktop.
+- **Pre-Warmed Studio Audio Cues:** Keeps the WASAPI cue endpoint pre-warmed while Studio is open to eliminate first-cue clipping.
+- **Spotify-Style Window Lifecycle & Seamless MSI MajorUpgrade:** Minimize (`_`) now minimizes normally to your Windows Taskbar / `Alt+Tab`, while Close (`X`) hides quietly to the System Tray by default (toggleable via **Close to Tray**). Per-user MSI upgrades replace previous versions cleanly in-place.
 
 ### Measured Footprint (x64 Release)
-- **Standalone binary:** `593.0 KB` (`open-mic.exe`, static `/MT` CRT, zero VC++ Redist or third-party DLLs)
-- **MSI installer:** `448 KB` (`{{MSI_NAME}}`, per-user no-UAC install with Start Menu shortcut, `PATH`, and automatic clean quit on upgrade/uninstall)
-- **Tray minimized:** `0.00%` CPU · `0.55 MB` Working Set / `2.73 MB` Private
-- **Studio open (live 30 fps scope):** `1.87%` 1-core (`0.094%` Task Manager) · `25.26 MB` Working Set / `9.36 MB` Private
-- **VAD DSP CPU:** `1.54 µs/frame` (`0.0154%` of 1 CPU core at 48 kHz / 10 ms frames)
-- **Mouse hook wakeups:** `0/sec` when using a keyboard mute key (on-demand `WH_MOUSE_LL`)
+- **MSI installer:** `{{MSI_KB}} KB` (`{{MSI_NAME}}`, per-user no-UAC install with Start Menu shortcut, `PATH`, and automatic clean quit on upgrade/uninstall)
+- **Standby in tray:** `0.00%` CPU · `0` active mic streams · `0` keyboard/mouse hook wakeups
+- **VAD DSP CPU:** `~1.53 µs/frame` (`0.0153%` of 1 CPU core at 48 kHz / 10 ms frames)
 
 ### Install
+Download and run `{{MSI_NAME}}`, or once merged on WinGet:
 ```powershell
 winget install NessDan.OpenMic
 ```
-Or download and run `{{MSI_NAME}}`.
 
 **SHA-256 (`{{MSI_NAME}}`):** `{{SHA256}}`
 '@
-$releaseNotes = $releaseNotesTemplate.Replace('{{TAG}}', $Tag).Replace('{{MSI_NAME}}', $MsiName).Replace('{{SHA256}}', $msiSha256)
+$releaseNotes = $releaseNotesTemplate.Replace('{{TAG}}', $Tag).Replace('{{MSI_NAME}}', $MsiName).Replace('{{MSI_KB}}', "$msiSizeKb").Replace('{{SHA256}}', $msiSha256)
 
 $releaseView = Invoke-External -FilePath "gh" -ArgumentList @("release", "view", $Tag, "--repo", $FullRepo)
 if ($releaseView.ExitCode -eq 0) {
@@ -276,6 +277,7 @@ if ($releaseView.ExitCode -eq 0) {
         Invoke-GhRequired -ArgumentList @(
             "release", "create", $Tag, $MsiPath,
             "--repo", $FullRepo,
+            "--target", "main",
             "--title", "OpenMic $Tag",
             "--notes-file", $notesFile
         ) -FailureContext "Failed to create GitHub release $Tag" | Out-Null
@@ -286,9 +288,15 @@ if ($releaseView.ExitCode -eq 0) {
 }
 Write-Host "GitHub Release $Tag is live: https://github.com/$FullRepo/releases/tag/$Tag" -ForegroundColor Green
 
+if ($SkipWingetSubmit) {
+    Write-Host "Skipping WinGet PR submission (-SkipWingetSubmit specified)." -ForegroundColor Yellow
+    exit 0
+}
+
 # (f) Submit WinGet manifest PR to microsoft/winget-pkgs
 Write-Step "Submitting NessDan.OpenMic $Version to $UpstreamWingetRepo"
-$prTitle = "New package: NessDan.OpenMic version $Version"
+$pkgExistsProbe = Invoke-External -FilePath "gh" -ArgumentList @("api", "repos/$UpstreamWingetRepo/contents/manifests/n/NessDan/OpenMic", "--silent")
+$prTitle = if ($pkgExistsProbe.ExitCode -eq 0) { "New version: NessDan.OpenMic version $Version" } else { "New package: NessDan.OpenMic version $Version" }
 
 if (Get-Command wingetcreate -ErrorAction SilentlyContinue) {
     Write-Host "Found wingetcreate on PATH; submitting via wingetcreate..."

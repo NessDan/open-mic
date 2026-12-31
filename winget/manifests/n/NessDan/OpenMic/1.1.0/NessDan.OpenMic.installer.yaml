@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: NessDan.OpenMic
+PackageVersion: 1.1.0
+InstallerLocale: en-US
+InstallerType: msi
+Scope: user
+UpgradeBehavior: install
+Commands:
+- open-mic
+AppsAndFeaturesEntries:
+- DisplayName: OpenMic
+  Publisher: NessDan
+  DisplayVersion: 1.1.0
+  ProductCode: '{80E4BF3B-514D-527F-BCE6-A6E08CA56EEF}'
+  UpgradeCode: '{3E8F61D0-94B2-4A77-8C15-D4E10F9B2026}'
+  InstallerType: msi
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/NessDan/open-mic/releases/download/v1.1.0/OpenMic-1.1.0-win-x64.msi
+  InstallerSha256: 8D9C4E29EB38CDB949DCB85A54666DA820982EFBC9F715D76B5AC86604D3557E
+  ProductCode: '{80E4BF3B-514D-527F-BCE6-A6E08CA56EEF}'
+ManifestType: installer
+ManifestVersion: 1.9.0

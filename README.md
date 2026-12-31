@@ -29,7 +29,7 @@ winget install NessDan.OpenMic
 Once installed, launch OpenMic from Start / terminal with `open-mic`.
 
 ### Windows Installer (MSI)
-Download `OpenMic-1.0.0-win-x64.msi` from [GitHub Releases](https://github.com/NessDan/open-mic/releases/latest) and double-click to install per-user (no UAC prompt required; adds **OpenMic** to your Start Menu, adds `open-mic` to `PATH`, and cleanly closes any running instance on upgrade or uninstall). Zero `.NET`, Electron, or VC++ Redistributable runtime required.
+Download `OpenMic-1.1.0-win-x64.msi` from [GitHub Releases](https://github.com/NessDan/open-mic/releases/latest) and double-click to install per-user (no UAC prompt required; adds **OpenMic** to your Start Menu, adds `open-mic` to `PATH`, and cleanly closes any running instance on upgrade or uninstall). Zero `.NET`, Electron, or VC++ Redistributable runtime required.
 
 ---
 
@@ -99,7 +99,7 @@ Download `OpenMic-1.0.0-win-x64.msi` from [GitHub Releases](https://github.com/N
 open-mic --minimized               # Start directly in the system tray (--tray alias)
 open-mic --toggle-mute             # Toggle mute on the running instance via IPC
 open-mic --quit                    # Gracefully exit a running instance (--exit alias)
-open-mic --version                 # Print version (OpenMic 1.0.0)
+open-mic --version                 # Print version (OpenMic 1.1.0)
 open-mic --help                    # Print CLI usage summary
 open-mic --self-test               # Run dry-run health, DSP CPU, and RAM benchmark
 open-mic --render-preview <dir>    # Export headless Studio and HUD preview PNGs
@@ -116,7 +116,7 @@ cmake -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 .\build\Release\open-mic.exe --self-test | Out-String
-.\scripts\build-msi.ps1             # Build dist\OpenMic-1.0.0-win-x64.msi
+.\scripts\build-msi.ps1             # Build dist\OpenMic-1.1.0-win-x64.msi
 ```
 
 ---

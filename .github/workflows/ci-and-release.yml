@@ -1,0 +1,109 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Visual Studio 2022 x64)
+        shell: pwsh
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Release
+        shell: pwsh
+        run: cmake --build build --config Release
+
+      - name: Run unit tests (CTest)
+        shell: pwsh
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Run headless self-test
+        shell: pwsh
+        run: |
+          $out = .\build\Release\open-mic.exe --self-test | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Resolve package version and build MSI
+        id: msi
+        shell: pwsh
+        run: |
+          $ver = ""
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)$') {
+            $ver = $Matches[1]
+          } else {
+            $hdr = Get-Content -LiteralPath "include/openmic/version.h" -Raw
+            if ($hdr -match 'kOpenMicVersion\s*=\s*"(\d+\.\d+\.\d+)"') {
+              $ver = $Matches[1]
+            } else {
+              throw "Could not parse kOpenMicVersion from include/openmic/version.h"
+            }
+          }
+          .\scripts\build-msi.ps1 -Version $ver
+          $msiName = "OpenMic-$ver-win-x64.msi"
+          $msiPath = "dist/$msiName"
+          $sha256 = (Get-FileHash -LiteralPath $msiPath -Algorithm SHA256).Hash.ToUpperInvariant()
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "msi_name=$msiName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "msi_path=$msiPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-mic-win-x64-${{ steps.msi.outputs.version }}
+          path: |
+            ${{ steps.msi.outputs.msi_path }}
+            build/Release/open-mic.exe
+
+      - name: Publish GitHub Release on tag (without clobbering pinned MSI)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $msiName = "${{ steps.msi.outputs.msi_name }}"
+          $msiPath = "${{ steps.msi.outputs.msi_path }}"
+          $sha256 = "${{ steps.msi.outputs.sha256 }}"
+
+          $ErrorActionPreference = "Continue"
+          $assetsJson = & gh release view $tag --json assets 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($releaseExists) {
+            $parsed = $assetsJson | ConvertFrom-Json
+            $alreadyHasMsi = @($parsed.assets | Where-Object { $_.name -eq $msiName }).Count -gt 0
+            if ($alreadyHasMsi) {
+              Write-Host "Release $tag already has $msiName attached; skipping upload to preserve pinned SHA-256."
+              exit 0
+            }
+            Write-Host "Release $tag exists without $msiName; uploading MSI asset..."
+            & gh release upload $tag $msiPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $notes = @"
+## OpenMic $tag
+
+Automated Windows x64 Release build.
+
+- **Installer:** ``$msiName`` (per-user no-UAC MSI)
+- **SHA-256:** ``$sha256``
+"@
+            & gh release create $tag $msiPath --title "OpenMic $tag" --notes $notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

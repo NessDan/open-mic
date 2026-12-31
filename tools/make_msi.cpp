@@ -307,7 +307,7 @@ bool set_summary_info(MSIHANDLE db, const std::wstring& package_code) {
       !set_str(kPidComments, L"OpenMic voice-activated Push-to-Talk utility") ||
       !set_str(kPidTemplate, L"x64;1033") || !set_str(kPidRevNumber, package_code.c_str()) ||
       !set_ft(kPidCreateDtm) || !set_ft(kPidLastSaveDtm) || !set_i4(kPidPageCount, 500) ||
-      !set_i4(kPidWordCount, 2) || !set_str(kPidAppName, L"OpenMic MSI Builder") ||
+      !set_i4(kPidWordCount, 10) || !set_str(kPidAppName, L"OpenMic MSI Builder") ||
       !set_i4(kPidSecurity, 2)) {
     std::wcerr << L"[make_msi] Failed setting SummaryInformation properties\n";
     return false;
@@ -325,7 +325,7 @@ bool set_summary_info(MSIHANDLE db, const std::wstring& package_code) {
 
 int wmain(int argc, wchar_t* argv[]) {
   std::filesystem::path out_msi;
-  std::wstring version = L"1.0.0";
+  std::wstring version = L"1.1.0";
   std::filesystem::path exe_path;
   std::filesystem::path license_path;
   std::filesystem::path readme_path;
@@ -498,8 +498,6 @@ int wmain(int argc, wchar_t* argv[]) {
       insert_property(db.handle, L"ProductLanguage", L"1033") &&
       insert_property(db.handle, L"Manufacturer", L"NessDan") &&
       insert_property(db.handle, L"UpgradeCode", kUpgradeCode) &&
-      insert_property(db.handle, L"ALLUSERS", L"2") &&
-      insert_property(db.handle, L"MSIINSTALLPERUSER", L"1") &&
       insert_property(db.handle, L"LIMITUI", L"1") &&
       insert_property(db.handle, L"ARPNOMODIFY", L"1") &&
       insert_property(db.handle, L"ARPNOREPAIR", L"1") &&
@@ -520,16 +518,28 @@ int wmain(int argc, wchar_t* argv[]) {
   }
 
   // 2. Directories, Components, Features
+  // Per-version Component GUIDs are required with RemoveExistingProducts sequenced after
+  // InstallInitialize (seq 1525) so InstallValidate never disallows upgrading versioned PE files.
+  const std::wstring comp_main_guid =
+      (version == L"1.0.0") ? std::wstring(kCompMainGuid)
+                            : make_deterministic_guid(
+                                  "NessDan.OpenMic.CompMain:" + wide_to_utf8(version), nullptr, 0);
+  const std::wstring comp_shortcut_guid =
+      (version == L"1.0.0")
+          ? std::wstring(kCompShortcutGuid)
+          : make_deterministic_guid("NessDan.OpenMic.CompShortcut:" + wide_to_utf8(version),
+                                    nullptr, 0);
+
   const std::wstring comp_main_sql =
       std::wstring(
           L"INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, "
           L"`Condition`, `KeyPath`) VALUES ('CompMain', '") +
-      kCompMainGuid + L"', 'INSTALLDIR', 256, '', 'OpenMicExe')";
+      comp_main_guid + L"', 'INSTALLDIR', 256, '', 'OpenMicExe')";
   const std::wstring comp_shortcut_sql =
       std::wstring(
           L"INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, "
           L"`Condition`, `KeyPath`) VALUES ('CompShortcut', '") +
-      kCompShortcutGuid + L"', 'ProgramMenuFolder', 260, '', 'RegInstallMarker')";
+      comp_shortcut_guid + L"', 'ProgramMenuFolder', 260, '', 'RegInstallMarker')";
 
   const std::wstring exe_version = version + L".0";
   const std::wstring file_exe_sql =
@@ -562,10 +572,13 @@ int wmain(int argc, wchar_t* argv[]) {
                L"('TARGETDIR', '', 'SourceDir')") &&
       exec_sql(db.handle,
                L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
-               L"('ProgramFiles64Folder', 'TARGETDIR', '.')") &&
+               L"('LocalAppDataFolder', 'TARGETDIR', '.')") &&
       exec_sql(db.handle,
                L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
-               L"('INSTALLDIR', 'ProgramFiles64Folder', 'OpenMic')") &&
+               L"('ProgramsFolderUser', 'LocalAppDataFolder', 'PROGRAMS|Programs')") &&
+      exec_sql(db.handle,
+               L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
+               L"('INSTALLDIR', 'ProgramsFolderUser', 'OpenMic')") &&
       exec_sql(db.handle,
                L"INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES "
                L"('ProgramMenuFolder', 'TARGETDIR', '.')") &&

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "openmic/key_controller.h"
+#include "openmic/version.h"
 
 namespace openmic {
 namespace {
@@ -1743,11 +1744,11 @@ void UiRenderer::render_studio(DibSurface& surface, const UiViewModel& vm, float
                     srect(32.0f, 738.0f, 632.0f, 20.0f), vm.status_toast,
                     DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     } else {
-      const std::wstring footer_hint = vm.config.close_to_tray
-                                           ? L"OPENMIC STUDIO v1.0.0  \u00B7  MINIMIZE [_] TO "
-                                             L"TASKBAR  \u00B7  CLOSE [X] HIDES TO SYSTEM TRAY"
-                                           : L"OPENMIC STUDIO v1.0.0  \u00B7  MINIMIZE [_] TO "
-                                             L"TASKBAR  \u00B7  CLOSE [X] QUITS APP";
+      const std::wstring footer_hint =
+          std::wstring(L"OPENMIC STUDIO v") + kOpenMicVersionWide +
+          (vm.config.close_to_tray
+               ? L"  \u00B7  MINIMIZE [_] TO TASKBAR  \u00B7  CLOSE [X] HIDES TO SYSTEM TRAY"
+               : L"  \u00B7  MINIMIZE [_] TO TASKBAR  \u00B7  CLOSE [X] QUITS APP");
       draw_text_gdi(chrome.dc, impl_->f_mono_tiny, rgb(0x6E, 0x6E, 0x68),
                     srect(18.0f, 738.0f, 646.0f, 20.0f), footer_hint,
                     DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
